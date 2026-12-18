@@ -3,7 +3,35 @@ import { mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { formatKnowledgePrompt, loadKnowledge, validateKnowledgeRefs } from '../lib/knowledge';
+import { formatKnowledgePrompt, loadKnowledge, selectKnowledgeSources, validateKnowledgeRefs } from '../lib/knowledge';
+
+test('colloquial care questions retrieve source content without shared wording or model calls', () => {
+  const documents = [{title:'资料甲',path:'knowledge/a.txt',url:'',revision:'v1',reviewStatus:'reference_only' as const,content:'长期护理：核对持续照护需求与既有安排。'}];
+  for (const query of ['失去自理能力后请人照顾怎么办', '以后生活不能自理了怎么办', 'Who pays if I cannot care for myself?']) {
+    const sources = selectKnowledgeSources(documents, query);
+    assert.equal(sources.length, 1, query);
+    assert.equal(sources[0].excerpt, documents[0].content, 'matching must not rewrite evidence');
+    assert.equal(sources[0].revision, 'v1');
+    assert.equal(sources[0].startLine, 1);
+  }
+  assert.deepEqual(selectKnowledgeSources(documents, '量子计算'), []);
+});
+
+test('topic aliases require supporting excerpt content rather than a folder or misleading title', () => {
+  const documents = [{title:'长期护理',path:'knowledge/long-term-care.txt',url:'',revision:'v1',reviewStatus:'reference_only' as const,content:'会议签到记录。'}];
+  assert.deepEqual(selectKnowledgeSources(documents, '以后生活不能自理了怎么办'), []);
+});
+
+test('bounded aliases distinguish four interview topics and preserve retrieval limits', () => {
+  const documents = ['人寿保险：家庭保障。','伤残收入保险：核对工作及收入中断保障。','年金：核对退休收入与流动性。','长期护理：核对照护安排。'].map((content,i)=>({title:`资料${i}`,path:`knowledge/${i}.txt`,url:'',revision:'v1',reviewStatus:'reference_only' as const,content}));
+  for (const [query,index] of [['万一我不在了，孩子念书的钱怎么办',0],['生病不能上班了，工资没了怎么办',1],['不上班以后每个月的生活费从哪里来',2],['以后生活不能自理了怎么办',3]] as const) {
+    assert.equal(selectKnowledgeSources(documents,query)[0]?.path,documents[index].path,query);
+  }
+  const many=Array.from({length:20},(_,i)=>({...documents[3],path:`knowledge/${i}.txt`,content:'长期护理：核对照护安排。'.repeat(80)}));
+  const sources=selectKnowledgeSources(many,'以后生活不能自理了怎么办');
+  assert(sources.length>0&&sources.length<=4);
+  assert(Buffer.byteLength(JSON.stringify(sources),'utf8')<=6000);
+});
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'aeconn-knowledge-'));
@@ -17,6 +45,24 @@ async function fixture() {
   await writeFile(join(knowledge, 'brochure.pdf'), 'not a real pdf', 'utf8');
   return { root, knowledge, cache: join(root, 'cache.json') };
 }
+
+test('reused snapshots isolate returned excerpts and refresh the full index on expiry', async () => {
+  const { knowledge } = await fixture();
+  const options = { remote: false, localDirectory: knowledge, cachePath: null, cacheTtlMs: 10 };
+  const lookup = (q:string, time:number) => loadKnowledge(q, {...options, now: () => time});
+  const first = await lookup('家庭责任', 1);
+  const original = {...first.sources[0]};
+  first.sources[0].excerpt = '调用者改写';
+  first.sources[0].path = 'unexpected';
+  assert.deepEqual((await lookup('家庭责任', 2)).sources[0], original);
+  assert.equal((await lookup('流动性', 3)).sources[0].path, 'knowledge/retirement.txt');
+  await writeFile(join(knowledge, 'life.md'), '年金领取。');
+  assert.deepEqual((await lookup('家庭责任', 10)).sources[0], original);
+  assert.deepEqual((await lookup('家庭责任', 11)).sources, []);
+  const next = await lookup('年金', 12);
+  assert.notEqual(next.revision, first.revision);
+  assert.equal(next.sources[0].excerpt, '年金领取。');
+});
 
 test('selects only relevant bounded local excerpts with immutable provenance', async () => {
   const { knowledge, cache } = await fixture();

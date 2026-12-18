@@ -125,7 +125,7 @@ async function createCase(session: BrowserSession, suffix: string): Promise<stri
   return String(result.data.caseId);
 }
 
-test('one multi-topic mock answer is reused by the next turn without inventing stored facts',async()=>{
+test('one multi-topic mock answer persists independently grounded fields and reuses them',async()=>{
   const advisor=new BrowserSession();
   await advisor.login('advisor1@aeconn.example');
   const caseId=await createCase(advisor,'paradox-reuse');
@@ -140,9 +140,47 @@ test('one multi-topic mock answer is reused by the next turn without inventing s
   assert.doesNotMatch(latest?.text??'',/[？?]/,'do not repeat care, coverage, budget or timing already expressed in the same answer');
   assert.match(latest?.text??'',/结束|交还|顾问/);
   const stored=db().prepare('SELECT doc FROM profile_fields WHERE case_id=?').all(caseId).map(row=>JSON.parse(String(row.doc)) as {key:string;sourceMessageIds:string[]});
-  assert.deepEqual(stored.map(row=>row.key),['goal'],'read-only conversation memory must not silently promote other fields into persisted facts');
+  assert.deepEqual(stored.map(row=>row.key).sort(),['budget','care','existing_ltc','goal','horizon'],'explicit clauses are grounded independently; planning memory alone is not a fact source');
   assert(stored.every(row=>row.sourceMessageIds.every(id=>conversation.some(message=>message.id===id&&message.role==='user'&&message.final))));
   assert.equal(getUsageSummary('org-demo',caseId,true).records.length,0,'mock interview has no paid usage reservations');
+});
+
+test('research mock interview reuses timing and liquidity, skips refusals and ends without paid usage', async () => {
+  const advisor=new BrowserSession();
+  await advisor.login('advisor1@aeconn.example');
+  const caseId=await createCase(advisor,'research-short-intake');
+  await advisor.action({action:'enterClient',caseId});
+  await advisor.action({action:'chooseEntry',caseId,entry:'annuity'});
+  for(const [index,text] of ['我想明年开始准备退休。这笔钱要留一部分应急。','这个不想说','我不知道。'].entries()){
+    const result=await advisor.action({action:'message',caseId,text,eventId:`research-short-${index}`});
+    assert.equal(result.response.status,200,JSON.stringify(result.data));
+  }
+  const {db}=await import('../lib/db');
+  const replies=db().prepare("SELECT doc FROM messages WHERE case_id=? AND role='assistant' ORDER BY rowid").all(caseId).map(row=>JSON.parse(String(row.doc)) as Message);
+  assert.equal(replies.filter(row=>/[？?]/.test(row.text)).length,3,'goal, assets, budget only; known timing and liquidity skipped');
+  assert.doesNotMatch(replies.at(-1)?.text??'',/[？?]/);
+  const fields=db().prepare('SELECT doc FROM profile_fields WHERE case_id=?').all(caseId).map(row=>JSON.parse(String(row.doc)) as {key:string;value:unknown;factStatus:string});
+  assert.deepEqual(fields.filter(f=>['assets','budget'].includes(f.key)).map(f=>[f.key,f.value,f.factStatus]),[['assets',null,'declined'],['budget',null,'unknown']]);
+  assert.equal(getUsageSummary('org-demo',caseId,true).records.length,0);
+});
+
+test('research mock refusal preserves stored conflict evidence', async () => {
+  const advisor=new BrowserSession();
+  await advisor.login('advisor1@aeconn.example');
+  const caseId=await createCase(advisor,'research-conflict');
+  await advisor.action({action:'enterClient',caseId});
+  await advisor.action({action:'chooseEntry',caseId,entry:'annuity'});
+  await advisor.action({action:'message',caseId,text:'我想准备退休。',eventId:'research-conflict-goal'});
+  const {db}=await import('../lib/db');
+  const source=db().prepare("SELECT id FROM messages WHERE case_id=? AND role='user'").get(caseId)!;
+  // Isolated synthetic fixture: no production case or database is used.
+  const conflict={key:'budget',value:null,currency:null,period:null,factStatus:'conflicting',sourceMessageIds:[String(source.id)],confirmedBy:null,confirmedAt:null};
+  db().prepare('INSERT INTO profile_fields VALUES(?,?,?)').run(caseId,'budget',JSON.stringify(conflict));
+  await advisor.action({action:'message',caseId,text:'还没想好',eventId:'research-conflict-next'});
+  await advisor.action({action:'message',caseId,text:'这个不想说',eventId:'research-conflict-refusal'});
+  assert.deepEqual(JSON.parse(String(db().prepare("SELECT doc FROM profile_fields WHERE case_id=? AND field_key='budget'").get(caseId)!.doc)),conflict);
+  const last=JSON.parse(String(db().prepare("SELECT doc FROM messages WHERE case_id=? AND role='assistant' ORDER BY rowid DESC LIMIT 1").get(caseId)!.doc)) as Message;
+  assert.doesNotMatch(last.text,/关于预算/);
 });
 
 test('focused mock interview handles progress and goodbye without facts, defers unclear budget, and offers an early finish', async () => {

@@ -21,15 +21,17 @@
 ## Personas and jobs
 - Advisor: select/create a case, interview or record a meeting, inspect facts/report, approve preview.
 - Client: answer one question at a time, pause/end easily, read subtitles.
-- Charles: distinguish review queue from client list and check the assigned report.
+- Charles: distinguish review queue from client list, check assigned reports and manage the local reference library. Drive and uploaded-material controls belong to this reviewer surface only.
 - Context: desktop Chrome/Edge and touch/mobile browsers. No physical-device acceptance inferred from screenshots.
 
 ## Information architecture
 - Keep 客户 / 复核 / 设置 / 已删除案例 with current role restrictions.
+- The reviewer workspace adds 资料库 under 设置. Its Google Drive panel must distinguish connection, catalog, pending review, approved scope and retrieval test results. Catalog access never implies that a file is approved for AI use.
 - Desktop: branded navigation, compact client list, main dossier workspace.
 - Case: quiet metadata header, prominent client identity, grouped actions, tabs, readable content.
 - Client interview (2026-10-30 revision): a single centered window, maximum 880px wide, replaces the asymmetric brand/chat split. Keep restrained branding in the header; welcome choices, conversation and controls share the same center axis. This supersedes the previous two-column client shell shown in the user's screenshot.
 - Client interview never exposes advisor details, reports or knowledge cards.
+- Advisor and client surfaces do not expose Drive filenames, imported source text, reviewer notes or library management actions. Customer chat remains focused on the conversation even when the server records approved source references for the internal report.
 
 ## Design principles
 - Hierarchy before decoration: one strong action, quiet secondary actions, restrained danger actions.

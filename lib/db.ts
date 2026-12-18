@@ -46,6 +46,10 @@ export function db():DatabaseSync {
     CREATE TABLE IF NOT EXISTS recording_chunks (session_id TEXT NOT NULL REFERENCES recording_sessions(id), chunk_index INTEGER NOT NULL, sha256 TEXT NOT NULL, duration_seconds REAL NOT NULL, offset_seconds REAL NOT NULL, status TEXT NOT NULL, audio BLOB, error TEXT, PRIMARY KEY(session_id,chunk_index));
     CREATE TABLE IF NOT EXISTS recording_segments (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES recording_sessions(id), chunk_index INTEGER NOT NULL, start_seconds REAL NOT NULL, end_seconds REAL NOT NULL, original_text TEXT NOT NULL, reviewed_text TEXT NOT NULL, speaker TEXT NOT NULL DEFAULT 'unclear', actor_id TEXT REFERENCES users(id));
     CREATE TABLE IF NOT EXISTS recording_extractions (session_id TEXT PRIMARY KEY REFERENCES recording_sessions(id), transcript_hash TEXT NOT NULL, message_session_id TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS messages_case ON messages(case_id);
+    CREATE INDEX IF NOT EXISTS cases_client ON cases(client_id);
+    CREATE INDEX IF NOT EXISTS cases_owner ON cases(owner_id);
+    CREATE INDEX IF NOT EXISTS cases_reviewer ON cases(reviewer_id);
     CREATE INDEX IF NOT EXISTS ai_usage_calls_org_day ON ai_usage_calls(org_id,budget_day_utc,status);
     CREATE INDEX IF NOT EXISTS ai_usage_calls_org_month ON ai_usage_calls(org_id,budget_month_utc,status);
     CREATE INDEX IF NOT EXISTS ai_usage_calls_case ON ai_usage_calls(case_id,status);
@@ -109,19 +113,21 @@ function migrateCaseNumbers(database:DatabaseSync) {
   database.exec('BEGIN IMMEDIATE');
   try{
     const clients=database.prepare('SELECT id,doc FROM clients ORDER BY rowid').all() as {id:string;doc:string}[];
+    const byClient=database.prepare('SELECT doc FROM cases WHERE client_id=? ORDER BY rowid');
     for(const row of clients){
       const client=unpack<Client>(row.doc);
-      const cases=database.prepare('SELECT id,doc FROM cases WHERE client_id=? ORDER BY rowid').all(row.id) as {id:string;doc:string}[];
-      const existingNumbers=cases.map(item=>unpack<Case>(item.doc).caseNumber).filter((value):value is number=>Number.isSafeInteger(value)&&Number(value)>=0);
-      const used=new Set<number>(),seen=new Set<number>();
-      let candidate=existingNumbers.length?Math.max(...existingNumbers)+1:0;
-      for(const item of cases){
-        const record=unpack<Case>(item.doc);
+      const cases=byClient.all(row.id).map(item=>unpack<Case>(item.doc));
+      const used=new Set<number>();
+      let candidate=cases.reduce((next,{caseNumber:n})=>Number.isSafeInteger(n)?Math.max(next,Number(n)+1):next,0);
+      for(const record of cases){
         const number=record.caseNumber;
-        if(!Number.isSafeInteger(number)||Number(number)<0||seen.has(Number(number))){while(used.has(candidate))candidate+=1;record.caseNumber=candidate;used.add(candidate);seen.add(candidate);candidate+=1;database.prepare('UPDATE cases SET doc=? WHERE id=?').run(pack(record),record.id);}
-        else{used.add(Number(number));seen.add(Number(number));}
+        if(!Number.isSafeInteger(number)||Number(number)<0||used.has(Number(number))){
+          record.caseNumber=candidate++;
+          database.prepare('UPDATE cases SET doc=? WHERE id=?').run(pack(record),record.id);
+        }
+        used.add(Number(record.caseNumber));
       }
-      const next=Math.max(client.nextCaseNumber??0,used.size?Math.max(...used)+1:0);
+      const next=Math.max(client.nextCaseNumber??0,candidate);
       if(client.nextCaseNumber!==next){client.nextCaseNumber=next;database.prepare('UPDATE clients SET doc=? WHERE id=?').run(pack(client),client.id);}
     }
     database.exec('COMMIT');

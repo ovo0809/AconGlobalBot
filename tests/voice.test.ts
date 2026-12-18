@@ -324,6 +324,9 @@ test('OpenAI realtime relay uses 24k audio, source item IDs, VAD interruption, a
   const update=received.find(event=>event.type==='session.update')?.session as {audio?:{input?:{format?:unknown;turn_detection?:unknown};output?:{format?:unknown}};instructions?:string;max_output_tokens?:number};
   assert.deepEqual(update.audio?.input?.format,{type:'audio/pcm',rate:24_000});assert.deepEqual(update.audio?.output?.format,{type:'audio/pcm',rate:24_000});assert.match(update.instructions||'',/missingPriorityItems/);assert.match(update.instructions||'',/conversationPlan\.focusTopics/);
   assert.match(update.instructions||'',/准确承接客户的意思/);
+  assert.match(update.instructions||'',/用钱时间和应急安排/);
+  assert.match(update.instructions||'',/随时能用的钱/);
+  assert.match(update.instructions||'',/营销奖励/);
   assert.equal(update.max_output_tokens,2_048);
   assert.match(update.instructions||'',/讨论家庭保障时核实家庭责任/);
   assert.match(update.instructions||'',/绝不是客户事实/);

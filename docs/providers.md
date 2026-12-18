@@ -34,7 +34,7 @@ mock 是显式选择，不是“缺少密钥后的隐式云端回退”。它不
 
 文字访谈与后台处理按所选 Provider 使用 OpenAI Responses REST API 或 Gemini Interactions REST API，均使用 JSON Schema 并设置 `store=false`。OpenAI 的拒答、不完整响应、HTTP 失败或结构不合法会明确失败，不会切换成模拟结果。
 
-当前本机验证选择 `OPENAI_MODEL=gpt-6-luna` 与 `OPENAI_REALTIME_MODEL=gpt-realtime-2.1`。真实 `GET /v1/models` 已返回 HTTP 200，证明凭证认证成功且列表中可见这两个模型；这不证明项目具有推理额度、模型输出质量或 Realtime 会话权限。随后项目真实 InterviewAgent 对一句合成客户输入发起 Responses 请求，收到 HTTP 429 `credit_balance_exhausted`／`insufficient_quota`，未得到 `reply` 或 `facts`。需补充可用余额／额度后重试，不能把模型列表可见写成推理通过。
+实际模型由本机环境显式选择。模型是否出现在账户列表中只能证明该次认证和可见性，不能证明推理额度、输出质量或 Realtime 会话权限。真实模型、账户和结果按执行日期记录在[工程验证记录](verification.md)，本页不保存一次性的余额状态或账户配置。
 
 单个 InterviewAgent 负责自然下一问与候选事实；文字模式逐轮保存，语音模式结束后从最终客户转写提取并保存。上下文包含当前案例的已知事实、最近 60 条最终对话、建档州和语言、缺失项及冲突项。建档信息不伪装成对话来源，顾问更正有独立来源标记且不能被模型当成新客户陈述。原文中的常见邮箱、电话和日期形式会脱敏，但这不是通用去标识保证；示范阶段使用合成客户。
 
@@ -60,7 +60,7 @@ OpenAI Realtime 使用服务端 Bearer 鉴权连接 `/v1/realtime`，API key 不
 
 自动测试覆盖：身份字段过滤和文本脱敏、四类别及案例内证据验证、未配置状态、同源 WebSocket 检查、一次性凭证消费、缺少云端配置时清晰失败；Gemini Live 假上游验证案例上下文只由服务端写入 setup、受控主动首问、自动 VAD／打断配置、最终转写、断线唯一 turn ID、超时残留 `final=false`、session resumption 以及恢复时不重复首问。OpenAI 假上游验证 Bearer 服务端连接、24kHz 输入／输出、案例指令、主动首问、自动 VAD、speech-started 停播、受限截断、source item ID、最终字幕和正常 drain。浏览器单测验证获取短凭证失败时麦克风轨道与 AudioContext 会立即释放。
 
-真实验证分层：OpenAI 凭证认证／模型列表请求已成功；OpenAI Responses 真实访谈请求已发出但因 API 余额不足失败，没有模型输出；真实 OpenAI Realtime、真实 Gemini API、真实云端音频、手机麦克风、回声消除、锁屏／后台恢复、网络重连时序和真实 HTTPS 代理均未执行。浏览器的 OpenAI 截断毫秒数使用实际 `AudioContext.currentTime` 并限制在已收到音频长度内，但不同手机的系统输出缓冲、蓝牙延迟和回声路径仍可能造成少量偏差；只有补足 API 额度并完成目标手机真机测试，才能验证听感与截断精度。假上游自动测试不能视为真实服务通过。
+真实验证状态会随账户、模型和设备变化，不在本页固化一次性的余额或凭证结果。当前执行证据以[工程验证记录](verification.md)和[验收账本](acceptance.md)为准。浏览器的 OpenAI 截断毫秒数使用实际 `AudioContext.currentTime` 并限制在已收到音频长度内，但不同手机的系统输出缓冲、蓝牙延迟和回声路径仍可能造成偏差。假上游、模拟访谈、浏览器视口和 OAuth 单元测试各自只能证明对应层级，不能替代真实模型、完整实时音频、目标手机或 Charles 业务验收。
 
 ## Ollama 与其他本地 Provider
 
@@ -87,4 +87,4 @@ Provider 边界允许未来按需增加本地实现，但当前仓库没有 Olla
 
 ## OpenAI 费用与用量
 
-OpenAI 调用现在必须带服务端确定的案例身份，经 SQLite 原子预留后才可连接上游。每案例 2 USD、每日 5 USD、每月 20 USD；完整 usage、缓存和音频分项入账，未知费用保留预留。没有费率的模型会拒绝调用。当前 selectors 继续为 mock，真实余额和设备验收未改变。详细配置、账本状态、语音保护与计费限制见 [usage.md](usage.md)。
+OpenAI 调用必须带服务端确定的案例身份，经 SQLite 原子预留后才可连接上游。当前应用级上限为每案例 8 USD、整个 Demo 所属组织每日 40 USD、每月 160 USD；完整 usage、缓存和音频分项入账，未知费用保留预留。没有费率的模型会拒绝调用。仓库默认 Provider 继续为 mock。详细配置、账本状态、语音保护与计费限制见 [usage.md](usage.md)。

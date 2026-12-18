@@ -596,6 +596,14 @@ function openAITurnId(active:ActiveVoice,itemId:string){
 function openAIAssistantTurnId(baseTurnId:string,itemId:string){return `${baseTurnId}:assistant:${itemId.replace(/[^A-Za-z0-9_.:-]/g,'_').slice(0,128)}`;}
 
 function openAIItemId(){return `msg_${randomUUID().replace(/-/g,'').slice(0,28)}`;}
+
+function trackOpenAIOutput(active:ActiveVoice,itemId:string,responseId:unknown){
+  if(typeof responseId==='string')active.openAIItemResponseIds.set(itemId,responseId);
+  if(!active.openAIOutputTurnIds.has(itemId)){
+    const baseTurnId=active.openAICurrentResponseTurnId||openAITurnId(active,itemId);
+    active.openAIOutputTurnIds.set(itemId,openAIAssistantTurnId(baseTurnId,itemId));
+  }
+}
 type OpenAIErrorCategory='quota'|'rate_limit'|'configuration'|'general';
 type OpenAIResponseTerminalStatus='incomplete'|'cancelled'|'failed';
 function openAIResponseOutcome(eventType:unknown,response:{status?:unknown;status_details?:unknown}|undefined):{status?:OpenAIResponseTerminalStatus;code?:VoiceDiagnosticCode}{
@@ -802,8 +810,7 @@ async function handleOpenAIUpstream(active:ActiveVoice,source:WebSocket,raw:WebS
   }
   if(type==='response.output_audio.delta'){
     if(typeof event.item_id!=='string'||typeof event.delta!=='string')return;
-    if(typeof event.response_id==='string')active.openAIItemResponseIds.set(event.item_id,event.response_id);
-    if(!active.openAIOutputTurnIds.has(event.item_id)){const baseTurnId=active.openAICurrentResponseTurnId||openAITurnId(active,event.item_id);active.openAIOutputTurnIds.set(event.item_id,openAIAssistantTurnId(baseTurnId,event.item_id));}
+    trackOpenAIOutput(active,event.item_id,event.response_id);
     const durationMs=base64PcmDurationMs(event.delta);
     active.lastOutputItemId=event.item_id;active.lastOutputAudioMs+=durationMs;active.openAIOutputAudioMs+=durationMs;
     const responseId=typeof event.response_id==='string'?event.response_id:active.openAIItemResponseIds.get(event.item_id)||active.openAICurrentResponseId;
@@ -815,8 +822,7 @@ async function handleOpenAIUpstream(active:ActiveVoice,source:WebSocket,raw:WebS
   }
   if(type==='response.output_audio_transcript.delta'){
     if(typeof event.item_id==='string'&&typeof event.delta==='string'){
-      if(typeof event.response_id==='string')active.openAIItemResponseIds.set(event.item_id,event.response_id);
-      if(!active.openAIOutputTurnIds.has(event.item_id)){const baseTurnId=active.openAICurrentResponseTurnId||openAITurnId(active,event.item_id);active.openAIOutputTurnIds.set(event.item_id,openAIAssistantTurnId(baseTurnId,event.item_id));}
+      trackOpenAIOutput(active,event.item_id,event.response_id);
       const text=mergeTranscript(active.openAIOutputText.get(event.item_id)||'',event.delta);
       active.openAIOutputText.set(event.item_id,text);send(active.browser,{type:'transcript',role:'assistant',text,final:false});
     }
@@ -824,8 +830,7 @@ async function handleOpenAIUpstream(active:ActiveVoice,source:WebSocket,raw:WebS
   }
   if(type==='response.output_audio_transcript.done'){
     if(typeof event.item_id!=='string')return;
-    if(typeof event.response_id==='string')active.openAIItemResponseIds.set(event.item_id,event.response_id);
-    if(!active.openAIOutputTurnIds.has(event.item_id)){const baseTurnId=active.openAICurrentResponseTurnId||openAITurnId(active,event.item_id);active.openAIOutputTurnIds.set(event.item_id,openAIAssistantTurnId(baseTurnId,event.item_id));}
+    trackOpenAIOutput(active,event.item_id,event.response_id);
     const text=typeof event.transcript==='string'?event.transcript:active.openAIOutputText.get(event.item_id)||'';
     active.openAIOutputText.delete(event.item_id);
     active.openAICompletedOutputs.set(event.item_id,text);

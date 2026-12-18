@@ -261,7 +261,7 @@ test('partial amount memory asks only for missing metadata and does not invent a
   const incomeQuestion = context.missingPriorityItems.find((item) => item.key === 'income');
   assert.equal(incomeQuestion?.kind, 'clarify');
   assert.match(incomeQuestion?.question ?? '', /币种/);
-  assert.match(incomeQuestion?.question ?? '', /每月还是每年/);
+  assert.doesNotMatch(incomeQuestion?.question ?? '', /每月还是每年/, 'ask only the first missing dimension this turn');
   assert.match(incomeQuestion?.question ?? '', /先跳过/);
   assert.doesNotMatch(incomeQuestion?.question ?? '', /多少/);
 
