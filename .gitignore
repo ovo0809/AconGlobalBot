@@ -10,4 +10,6 @@ playwright-report/
 output/
 tmp/
 *.log
+*.dpapi
+client_secret*.json
 .DS_Store

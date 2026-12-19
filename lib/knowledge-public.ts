@@ -8,6 +8,14 @@ export function safeMaterialSourceUrl(source:KnowledgeSource):string|null {
   return source.url===expected||source.url.startsWith(`${expected}#L`)?expected:null;
 }
 
+/** Internal reviewed Drive snapshot, never a Google credential-bearing URL. */
+export function safeDriveSourceUrl(source:KnowledgeSource):string|null {
+  if(!/^[a-f0-9]{64}$/.test(source.revision))return null;
+  const id=source.path.match(/^drive\/([a-f0-9-]{36})\//)?.[1];if(!id)return null;
+  const expected=`/api/google-drive?id=${id}&revision=${source.revision}`;
+  return source.url===expected||source.url.startsWith(`${expected}#L`)?expected:null;
+}
+
 /** Public customer responses may expose only this repository's pinned public files. */
 export function safeKnowledgeUrl(source: KnowledgeSource): string | null {
   try {

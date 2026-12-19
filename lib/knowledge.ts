@@ -43,13 +43,8 @@ export interface KnowledgeContext {
   notices: string[];
 }
 
-interface KnowledgeDocument {
-  title: string;
-  path: string;
-  url: string;
-  revision: string;
+interface KnowledgeDocument extends Pick<KnowledgeSource, 'title' | 'path' | 'url' | 'revision' | 'reviewStatus'> {
   content: string;
-  reviewStatus: KnowledgeSource['reviewStatus'];
 }
 
 interface KnowledgeSnapshot {
@@ -77,20 +72,16 @@ function digest(value: string): string { return createHash('sha256').update(valu
 function normalizePath(value: string): string { return value.replaceAll('\\', '/').replace(/^\.\//, ''); }
 function encodedPath(value: string): string { return value.split('/').map(encodeURIComponent).join('/'); }
 function shorten(value: string, length: number): string { return value.length <= length ? value : value.slice(0, length); }
-function truncateUtf8(value: string, maximum: number): string {
+function truncateUtf8(value: string, maximum: number, bytes = utf8Bytes): string {
   if (maximum <= 0) return '';
-  if (utf8Bytes(value) <= maximum) return value;
-  let low = 0;
-  let high = value.length;
+  if (bytes(value) <= maximum) return value;
+  let low = 0, high = value.length;
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    const candidate = value.slice(0, middle);
-    if (utf8Bytes(candidate) <= maximum) low = middle;
+    if (bytes(value.slice(0, middle)) <= maximum) low = middle;
     else high = middle - 1;
   }
-  let output = value.slice(0, low);
-  if (/[\uD800-\uDBFF]$/.test(output)) output = output.slice(0, -1);
-  return output;
+  return value.slice(0, low).replace(/[\uD800-\uDBFF]$/, '');
 }
 function boundNotices(values: string[]): string[] {
   const output: string[] = [];
@@ -158,17 +149,15 @@ async function readCache(path: string | null, namespace: string): Promise<Knowle
     handle = await open(path, 'r');
     const info = await handle.stat();
     if (!info.isFile() || info.size > MAX_CACHE_BYTES) return null;
-    const chunks: Buffer[] = [];
+    const buffer = Buffer.allocUnsafe(info.size + 1);
     let bytes = 0;
-    while (true) {
-      const chunk = Buffer.allocUnsafe(Math.min(64_000, MAX_CACHE_BYTES + 1 - bytes));
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+    while (bytes < buffer.length) {
+      const {bytesRead} = await handle.read(buffer, bytes, buffer.length - bytes);
       if (!bytesRead) break;
       bytes += bytesRead;
-      if (bytes > MAX_CACHE_BYTES) return null;
-      chunks.push(chunk.subarray(0, bytesRead));
     }
-    return safeCache(JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')), namespace);
+    if (bytes !== info.size) return null; // A concurrent rewrite cannot be a trusted snapshot.
+    return safeCache(JSON.parse(buffer.toString('utf8', 0, bytes)), namespace);
   } catch { return null; }
   finally { await handle?.close().catch(() => undefined); }
 }
@@ -191,19 +180,16 @@ function remaining(deadline: number): number {
   return milliseconds;
 }
 
-async function fetchJson(fetcher: typeof fetch, url: string, deadline: number): Promise<unknown> {
-  const response = await fetcher(url, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'AconGlobalBot-knowledge-reader' },
-    signal: AbortSignal.timeout(remaining(deadline)),
-  });
+async function fetchText(fetcher: typeof fetch, url: string, deadline: number, metadata = false) {
+  const headers = new Headers({'User-Agent': 'AconGlobalBot-knowledge-reader'});
+  if (metadata) headers.set('Accept', 'application/vnd.github+json');
+  const response = await fetcher(url, {headers, signal: AbortSignal.timeout(remaining(deadline))});
   if (!response.ok) throw new Error(`GitHub knowledge request failed with HTTP ${response.status}.`);
-  return JSON.parse(await readResponseText(response, MAX_METADATA_BYTES));
+  return readResponseText(response, metadata ? MAX_METADATA_BYTES : MAX_FILE_BYTES);
 }
 
-async function fetchText(fetcher: typeof fetch, url: string, deadline: number): Promise<string> {
-  const response = await fetcher(url, { headers: { 'User-Agent': 'AconGlobalBot-knowledge-reader' }, signal: AbortSignal.timeout(remaining(deadline)) });
-  if (!response.ok) throw new Error(`GitHub knowledge file failed with HTTP ${response.status}.`);
-  return readResponseText(response, MAX_FILE_BYTES);
+async function fetchJson(fetcher: typeof fetch, url: string, deadline: number): Promise<unknown> {
+  return JSON.parse(await fetchText(fetcher, url, deadline, true));
 }
 
 async function readResponseText(response: Response, maximum: number): Promise<string> {
@@ -222,10 +208,7 @@ async function readResponseText(response: Response, maximum: number): Promise<st
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
-  const joined = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
-  return new TextDecoder('utf-8', { fatal: true }).decode(joined);
+  return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes));
 }
 
 async function remoteSnapshot(fetcher: typeof fetch, now: number): Promise<KnowledgeSnapshot> {
@@ -342,15 +325,41 @@ async function localSnapshot(directory: string, now: number, namespace: string):
   };
 }
 
-function terms(value: string): Set<string> {
+function terms(value: string, excerpt?: string): Set<string> {
   const normalized = value.normalize('NFKC').toLowerCase();
-  const output = new Set<string>();
-  for (const token of normalized.match(/[a-z0-9]{2,}/g) || []) output.add(token);
-  for (const run of normalized.match(/[\p{Script=Han}]{2,}/gu) || []) {
-    for (let index = 0; index < run.length - 1; index += 1) output.add(run.slice(index, index + 2));
+  const output = new Set(normalized.match(/[a-z0-9]{2,}/g) ?? []);
+  for (const run of normalized.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
+    for (let index = 0; index < run.length - 1; index++) output.add(run.slice(index, index + 2));
   }
+  // Alias keys cannot collide with lexical tokens. Only the excerpt can support a topic.
+  const text = (excerpt ?? value).normalize('NFKC');
+  if (output.size || excerpt !== undefined) INTERVIEW_TOPIC_ALIASES.forEach((topic, i) => {
+    if ((excerpt === undefined ? topic.question : topic.source).test(text)) output.add('@' + i);
+  });
   return output;
 }
+
+// Bounded interview vocabulary, not model inference or additional source text.
+// A colloquial question may boost only excerpts that actually name the topic;
+// titles and paths alone cannot provide that semantic evidence.
+const INTERVIEW_TOPIC_ALIASES = [
+  {
+    question: /人寿|寿险|life insurance|(?:我|我们).{0,6}(?:不在了|去世|身故)|(?:passed away|if i die)/i,
+    source: /人寿|寿险|life insurance/i,
+  },
+  {
+    question: /伤残|失能|收入中断|disability income|(?:生病|受伤|伤病).{0,10}(?:不能|无法).{0,5}(?:上班|工作)|(?:too sick|injured).{0,15}(?:work|earn)/i,
+    source: /伤残收入|伤残保险|失能收入|收入中断|disability(?: income| insurance)/i,
+  },
+  {
+    question: /年金|退休收入|annuit(?:y|ies)|(?:退休|不上班).{0,16}(?:生活费|每个月|收入)|retirement income/i,
+    source: /年金|退休收入|annuit(?:y|ies)|retirement income/i,
+  },
+  {
+    question: /长期护理|长期照护|長期護理|長期照護|(?:不能|无法|失去|喪失|無法).{0,4}自理|long[ -]term care|(?:cannot|can['’]t|unable to).{0,8}care for (?:myself|yourself|themselves)/i,
+    source: /长期护理|长期照护|長期護理|長期照護|long[ -]term care/i,
+  },
+];
 
 function chunks(document: KnowledgeDocument): KnowledgeSource[] {
   const lines = document.content.replaceAll('\r\n', '\n').split('\n');
@@ -359,14 +368,14 @@ function chunks(document: KnowledgeDocument): KnowledgeSource[] {
   let start = 0;
   while (start < lines.length) {
     let end = start;
-    let excerpt = '';
-    while (end < lines.length) {
-      const next = `${excerpt}${excerpt ? '\n' : ''}${lines[end]}`;
-      if (excerpt && utf8Bytes(next) > CHUNK_TARGET_BYTES) break;
-      excerpt = next;
-      end += 1;
-      if (utf8Bytes(excerpt) >= CHUNK_TARGET_BYTES) break;
+    let bytes = 0;
+    while (end < lines.length && bytes < CHUNK_TARGET_BYTES) {
+      const next = bytes + (bytes ? 1 : 0) + utf8Bytes(lines[end]);
+      if (bytes && next > CHUNK_TARGET_BYTES) break;
+      bytes = next;
+      end++;
     }
+    const excerpt = lines.slice(start, end).join('\n');
     const clean = excerpt.trim();
     if (clean) {
       const startLine = start + 1;
@@ -386,38 +395,70 @@ export function selectKnowledgeSources(documents: KnowledgeDocument[], query: st
   return rankKnowledgeSources(documents.flatMap(chunks),query);
 }
 
-export function rankKnowledgeSources(sources:KnowledgeSource[],query:string):KnowledgeSource[] {
-  const queryTerms = terms(query);
-  if (!queryTerms.size) return [];
-  const ranked = sources.map((source) => {
-    const bodyTerms = terms(`${source.title} ${source.path} ${source.excerpt}`);
-    let matches = 0;
-    for (const term of queryTerms) if (bodyTerms.has(term)) matches += term.length > 2 ? 2 : 1;
-    return { source, score: matches };
-  }).filter((row) => row.score > 0)
-    .sort((a, b) => b.score - a.score || a.source.path.localeCompare(b.source.path) || a.source.startLine - b.source.startLine);
-  const selected: KnowledgeSource[] = [];
-  for (const { source } of ranked) {
-    if (selected.length >= MAX_SOURCES) break;
-    const empty = { ...source, excerpt: '' };
-    if (utf8Bytes(JSON.stringify([...selected, empty])) > MAX_CONTEXT_BYTES) break;
-    let low = 0;
-    let high = source.excerpt.length;
-    while (low < high) {
-      const middle = Math.ceil((low + high) / 2);
-      const excerpt = source.excerpt.slice(0, middle);
-      if (utf8Bytes(JSON.stringify([...selected, { ...source, excerpt }])) <= MAX_CONTEXT_BYTES) low = middle;
-      else high = middle - 1;
+function sourceTerms({title, path, excerpt}: KnowledgeSource) {
+  return terms(`${title} ${path} ${excerpt}`, excerpt);
+}
+
+function weight(term: string) { return term.startsWith('@') ? 4 : term.length > 2 ? 2 : 1; }
+
+// Only immutable GitHub/local snapshots own indexes. Never retain queries or private approvals.
+const indexes = new WeakMap<KnowledgeSnapshot, Map<string, KnowledgeSource[]>>();
+function searchSnapshot(snapshot: KnowledgeSnapshot, query: string) {
+  const keys = terms(query);
+  if (!keys.size) return [];
+  let index = indexes.get(snapshot);
+  if (!index) {
+    index = new Map();
+    for (const document of snapshot.documents) {
+      for (const source of chunks(document)) {
+        for (const key of sourceTerms(source)) {
+          const matches = index.get(key);
+          if (matches) matches.push(source);
+          else index.set(key, [source]);
+        }
+      }
     }
-    const excerpt = source.excerpt.slice(0, low).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+    indexes.set(snapshot, index);
+  }
+  const scores = new Map<KnowledgeSource, number>();
+  for (const term of keys) {
+    const points = weight(term);
+    for (const source of index.get(term) ?? []) scores.set(source, (scores.get(source) ?? 0) + points);
+  }
+  return topSources(Array.from(scores, ([source, score]) => ({source, score})));
+}
+
+export function rankKnowledgeSources(sources: KnowledgeSource[], query: string): KnowledgeSource[] {
+  const keys = terms(query);
+  if (!keys.size) return [];
+  return topSources(sources.map(source => {
+    const body = sourceTerms(source);
+    let score = 0;
+    for (const term of keys) if (body.has(term)) score += weight(term);
+    return {source, score};
+  }).filter(row => row.score > 0));
+}
+
+function topSources(ranked: {source: KnowledgeSource; score: number}[]) {
+  ranked.sort((a,b) => b.score - a.score || a.source.path.localeCompare(b.source.path) || a.source.startLine - b.source.startLine);
+  const selected: KnowledgeSource[] = [];
+  // Charge brackets and commas once. JSON escaping also counts toward the UTF-8 limit.
+  let remaining = MAX_CONTEXT_BYTES - 2;
+  for (const {source} of ranked) {
+    const overhead = utf8Bytes(JSON.stringify({...source, excerpt: ''})) + (selected.length ? 1 : 0);
+    const excerpt = truncateUtf8(source.excerpt, remaining - overhead, jsonTextBytes).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
     if (!excerpt) break;
-    selected.push({ ...source, excerpt });
+    selected.push({...source, excerpt});
+    if (selected.length === MAX_SOURCES) break;
+    remaining -= overhead + jsonTextBytes(excerpt);
   }
   return selected;
 }
 
+function jsonTextBytes(text: string) { return utf8Bytes(JSON.stringify(text)) - 2; }
+
 function context(snapshot: KnowledgeSnapshot, query: string, status?: KnowledgeContext['status'], extraNotices: string[] = []): KnowledgeContext {
-  const sources = selectKnowledgeSources(snapshot.documents, query);
+  const sources = searchSnapshot(snapshot, query);
   const availabilityNotice = !snapshot.documents.length
     ? ['knowledge/ 当前没有可检索的业务资料。']
     : !sources.length ? ['没有找到与当前案例相关的资料片段。'] : [];
@@ -449,33 +490,24 @@ export async function loadKnowledge(query: string, options: KnowledgeLoadOptions
   const memory = memoryCache.get(key);
   if (memory && now - memory.fetchedAt < ttl) return context(memory, query);
   const persisted = memory ?? await readCache(cachePath, namespace);
-  if (remote) {
-    try {
-      const snapshot = await withinRemoteDeadline(remoteSnapshot(options.fetcher ?? fetch, now));
-      memoryCache.set(key, snapshot);
-      failureCache.delete(key);
-      await writeCacheFile(cachePath, snapshot);
-      return context(snapshot, query);
-    } catch {
-      const notice = persisted
-        ? 'GitHub 资料暂时不可用；本次使用上次成功缓存的 GitHub 资料。'
-        : 'GitHub 资料暂时不可用，且没有可用的 GitHub 缓存。';
-      failureCache.set(key, { until: now + 30_000, snapshot: persisted || undefined, notice });
-      return persisted ? context(persisted, query, 'stale', [notice]) : { revision: '', sources: [], status: 'unavailable', notices: [notice] };
-    }
+  if (!remote && !localDirectory) {
+    return persisted ? context(persisted, query, 'stale', ['资料源暂时不可用；本次使用上次成功缓存的资料。'])
+      : { revision: '', sources: [], status: 'unavailable', notices: ['没有可读取的知识资料。'] };
   }
-  if (localDirectory) {
-    try {
-      const snapshot = await localSnapshot(localDirectory, now, namespace);
-      memoryCache.set(key, snapshot);
-      await writeCacheFile(cachePath, snapshot);
-      return context(snapshot, query);
-    } catch {
-      if (persisted) return context(persisted, query, 'stale', ['本地资料暂时不可用；本次使用上次成功缓存的资料。']);
-    }
+  try {
+    const snapshot = remote ? await withinRemoteDeadline(remoteSnapshot(options.fetcher ?? fetch, now))
+      : await localSnapshot(localDirectory!, now, namespace);
+    memoryCache.set(key, snapshot);
+    failureCache.delete(key);
+    await writeCacheFile(cachePath, snapshot);
+    return context(snapshot, query);
+  } catch {
+    const notice = remote
+      ? persisted ? 'GitHub 资料暂时不可用；本次使用上次成功缓存的 GitHub 资料。' : 'GitHub 资料暂时不可用，且没有可用的 GitHub 缓存。'
+      : persisted ? '本地资料暂时不可用；本次使用上次成功缓存的资料。' : '没有可读取的知识资料。';
+    if (remote) failureCache.set(key, { until: now + 30_000, snapshot: persisted || undefined, notice });
+    return persisted ? context(persisted, query, 'stale', [notice]) : { revision: '', sources: [], status: 'unavailable', notices: [notice] };
   }
-  if (persisted) return context(persisted, query, 'stale', ['资料源暂时不可用；本次使用上次成功缓存的资料。']);
-  return { revision: '', sources: [], status: 'unavailable', notices: ['没有可读取的知识资料。'] };
 }
 
 export function formatKnowledgePrompt(value?: KnowledgeContext): string {

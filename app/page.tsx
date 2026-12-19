@@ -414,7 +414,7 @@ function ReportView({data,report,act,busy,setHandoff}:{data:Bootstrap;report?:Re
 }
 
 function KnowledgeSources({sources,analyses,allowPrivateLinks=false}:{allowPrivateLinks?:boolean;sources:NonNullable<Bootstrap['messages'][number]['knowledge']>['sources'];analyses:ReportRecord['analyses']}) {
-  const visible=presentKnowledgeSources(sources,analyses).map(source=>({...source,safeUrl:!allowPrivateLinks&&source.safeUrl?.startsWith('/api/materials')?null:source.safeUrl}));
+  const visible=presentKnowledgeSources(sources,analyses).map(source=>({...source,safeUrl:!allowPrivateLinks&&source.safeUrl?.startsWith('/api/')?null:source.safeUrl}));
   if(!visible.length)return null;
   return <details className="knowledge-sources"><summary>检索到的参考资料 · {visible.length}</summary><p className="knowledge-boundary">资料与客户事实分开保存，仍需顾问与 Charles 复核。列入上下文不代表 AI 已实际引用。</p>{visible.map(source=><article key={`${source.id}:${source.revision}`}><div><b>{source.id} · {source.title}</b><span>{source.reviewStatus==='demo_unapproved'?'合成示例／未批准':'参考资料／待人工复核'}</span></div><small>{source.path} · {source.lineLabel} · 版本 {source.revision}</small><small>{source.citedBy.length?`AI 标注用于：${source.citedBy.map(category=>categories.find(item=>item.id===category)?.title||category).join('、')}`:'未被模型标注为引用'}</small><blockquote>{source.excerpt}</blockquote>{source.safeUrl?<a href={source.safeUrl} target="_blank" rel="noreferrer">查看固定版本原文</a>:<span className="muted-source">来源摘录已保存在报告中；原文件按访问权限查看</span>}</article>)}</details>;
 }

@@ -28,6 +28,7 @@ export default defineConfig({
       VOICE_PROVIDER: 'mock',
       RECORDING_PROVIDER: 'mock',
       KNOWLEDGE_REMOTE: 'off',
+      GOOGLE_DRIVE_ENABLED: 'off',
       KNOWLEDGE_LOCAL_DIR: './tests/fixtures/knowledge',
     },
   },

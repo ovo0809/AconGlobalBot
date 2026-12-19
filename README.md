@@ -1,6 +1,16 @@
 # Aeconn AI Agent · 顾问访谈 Demo
 
+## 2026-12-18 · 可复核的模拟访谈
+
+[完整访谈截图](docs/examples/ltc-20261218/conversation.png) · [客户画像截图](docs/examples/ltc-20261218/report.png) · [三页合成 PDF](docs/examples/ltc-20261218/ltc-synthetic.pdf) · [复现步骤与验收边界](docs/verification.md)
+
+同一条回答中的目标、开始时间、每月预算和照护偏好均可追溯。客户明确表示不清楚的安排仍标为未知。另以模拟 Google 文件验证批准前后、撤回和跨案例检索。两项测试独立执行，合成报告不声称引用了私人 Drive。
+
+本机 Windows 通过 397 项单元与服务测试、71 项浏览器测试。真实云端问答、连续语音、手机和业务验收仍待完成。Next.js 16.4.3 报安全警告，公开部署前需处理。以下历史记录按日期阅读。
+
 快速查看：[当前进度与未验收项目](docs/progress.md) · [给 Charles 的资料投喂入门](docs/materials-quickstart.md)。
+
+本机 Google Drive 参考资料新增工程接入：只读授权、目录分页、选择导入与 Charles 复核，之后用于文字访谈和报告检索；默认关闭，真实授权和验证状态见[配置步骤与限制](docs/google-drive.md)。不自动批准全账号资料，也不启用付费 AI 或邮件。
 
 2026-11-04 同步：访谈新增有来源的只读对话记忆与少问策略，报告采用上下文整理、分节指导和本地阅读检查；保留单访谈 Agent、历史版本、原审批与每案例 $8／UTC 每天 $40／每月 $160。最新离线工程验证为 328/328 单测及 5/5 报告主流程浏览器回归，真实模型新流程、目标手机与 Charles 业务验收另行记录。[报告编排说明](docs/report-coauthoring.md) · [两页合成报告示例](docs/examples/aeconn-report-coauthoring-synthetic-20261104.pdf) · [实际验证记录](docs/verification.md)。本仓库仅包含代码、项目文档与明确标记的合成示例，不包含本机业务数据库、密钥、客户上传资料或私人商务报价。
 

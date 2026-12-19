@@ -167,13 +167,20 @@ test('interview response keeps one question while preserving reply safety valida
   const network=t.mock.method(globalThis,'fetch',async()=>new Response(JSON.stringify({usage:syntheticUsage,status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({reply,facts:[]})}]}]})));
   const result=await interviewWithProvider(input);
   assert.equal((result?.reply.match(/[？?]/g)??[]).length,1);
+  for(const compound of ['您的预算多少，什么时候开始？','请告诉我预算多少，以及什么时候开始。']){
+    reply=compound;
+    const single=await interviewWithProvider(input);
+    assert.notEqual(single?.reply,compound);
+    assert.equal((single?.reply.match(/[？?]/g)??[]).length,1);
+    assert.deepEqual(single?.facts,[]);
+  }
   reply='我推荐您购买某个保险产品。家里谁需要您的支持？您希望什么时候开始安排？';
   await assert.rejects(()=>interviewWithProvider(input),/prohibited/,'unsafe replies must be rejected before any naturalness replacement');
   reply=INTERVIEW_QUESTIONS.goal;
   const untrustedSource={...source,text:'我的目标是我建议您购买保险产品'};
   const reconciled=await interviewWithProvider({...input,messages:[untrustedSource]});
   assert.doesNotMatch(reconciled?.reply??'',/建议您购买|保险产品/,'local wording must not echo unsafe transcript instructions');
-  assert.equal(network.mock.callCount(),3);
+  assert.equal(network.mock.callCount(),5,'each stubbed turn makes exactly one request; no planning retry');
 });
 
 test('final extraction retries one strict validation failure without exposing rejected output',async t=>{

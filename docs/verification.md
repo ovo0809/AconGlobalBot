@@ -1,5 +1,68 @@
 # 工程验证记录
 
+## 2026-12-18 · 隔离发布复测
+
+本机 Windows，Node 24.19.0，npm 11.17.0，Playwright Chromium。以 `2c721795` 加这次工作区变更创建隔离副本，使用本机已有依赖和临时 SQLite。未复制 .env.local、业务库或 Drive 文件。默认 mock、dry_run、远端知识关闭，Drive 通过测试替身提供元数据和正文。没有发送邮件或请求付费模型。
+
+| 命令 | 本机结果 |
+| --- | --- |
+| `npm run typecheck`、`npm run lint` | 均退出 0 |
+| `npm test` | 397 通过，0 失败，0 跳过。包含新增 Drive 口语检索回归 |
+| `npm run build` | 首次受 Next.js 16.4.3 安全警告中止，原命令重试通过 |
+| `npm run test:e2e` | 开发服务同样提示，重试后 71 项通过，含 Windows 合成大视频和假麦克风 |
+| `npm run test:e2e -- grounded-report.spec.ts` | 调整截图视口以完整显示对话后单独复跑，服务重试后 1 项通过，取本次输出为附件 |
+
+**复现检索**。运行 `node --import tsx --test tests/google-drive-library.test.ts`。用“失去自理能力后请人照顾怎么办”查询。初稿未命中，批准后唯一命中复核文本且版本相等。客户公开上下文无私有来源，跨案例及“量子计算”均无结果，撤回后原问题也不再命中。该测试不验证真实 Google 授权或模型对资料的理解。
+
+**复现报告**。上表最后一条命令使用合成顾问、临时数据库与真实应用服务。通过接口建档后在 Chromium 操作访谈，核对当前案例 ID、来源消息、金额周期、未知值、报告内容与 PDF 响应。产物在 `test-results/` 下该用例目录，下一轮测试前应留存。另用 pypdf 核对首页文字，用 Poppler 渲染并目视检查三页中文和页码。见[本次证据](examples/README.md)。各次生成时间和案例标识会变化。
+
+**边界**。框架重试通过未消除安全警告，应在公开部署前核对补丁并回归。未做真实云服务、手机和 Charles 业务签收。历史测试计数及配置只描述各自日期。
+
+## 2026-11-14：研究建议接入简短访谈（无付费 API）
+
+Windows / Node v24.19.0，在当前工作分支增量修改 `lib/interview.ts` 与 `lib/service.ts` 的 mock 保存分支，保留原有 Drive 未提交工作。没有读取或改动真实案例数据库，测试均使用合成输入及测试自身的临时 SQLite。
+
+- 新增研究专项先复现 5 项失败、1 项通过；实现后扩展至 8 项，覆盖短未知/拒答、session/中断/多问隔离、冲突保留、时间/应急/照护复用、单轮单问、单项金额补充和主动恢复回答。
+- `node --import tsx --test tests/interview-research.test.ts tests/interview.test.ts tests/interview-focus.test.ts tests/service.test.ts tests/providers.test.ts tests/voice.test.ts tests/ai-usage.test.ts`：143/143 通过。服务回归验证复用后只问 goal/assets/budget、未知和拒答为 null、付费用量记录为零；假模型验证本地替换不增加请求；假 WebSocket 验证研究规则随共享提示传入语音。
+- `npm test`：383/383 通过，0 失败、0 跳过。`npm run typecheck`、`npm run lint`、`git diff --check` 通过。
+- 本机环境仅白名单比较：LLM/VOICE/RECORDING 均为 mock；费用上限仍为每案例 $8、每天 $40、每月 $160，未修改环境文件、密钥、账本或预算代码。
+- 真实 API、实体麦克风、目标手机、真实提问自然度及 Charles 业务复核：本轮均未执行。未运行生产构建或浏览器 E2E；本次无页面布局改动，不能把合成通过当作真实连续语音验收。未发送邮件、未自动批准研究资料、未推送 GitHub。
+
+本机详细输出：`tmp/research-targeted.log`、`tmp/research-full-tests.log`、`tmp/research-typecheck.log`、`tmp/research-lint.log`（私有、非交付依赖）。
+
+同日接续复核：重新运行上述访谈／服务／Provider／语音／费用专项，143/143 通过（`tmp/research-targeted-recheck.log`）；再次运行 typecheck、lint 和 `git diff --check` 均通过。只输出本机配置白名单，确认三类 Provider 仍为 mock、预算仍为 8/40/160。本次复核未追加代码改动，也未调用付费 API；全套 383 项结果沿用本轮已有完整日志，不声称再次运行全套。
+
+## 2026-11-12：真实 Google Drive 只读授权与目录验证
+
+用户完成官方同意后，授权脚本正常退出并将凭证保存到 Windows CurrentUser DPAPI。使用项目原有授权模块在独立进程刷新令牌，调用 Google Drive `about` 核实与本机预期账号一致，并通过原有 `GoogleDriveClient.listPage()` 成功列出第一页 100 项；`hasMore=true`、`incompleteSearch=false`，不代表全盘已扫描。仅读取身份和目录元数据，没有读取文件正文、写入 Drive 或调用付费 AI。账号明文及目录文件名不写入公共文档。
+
+本机显式开启 GOOGLE_DRIVE_ENABLED=on；三类 provider 保持 mock、邮件 dry_run，费用上限 8/40/160。最新开发服务成功启动，浏览器登录页正常。只读聚合检查显示本机 Drive 导入和批准记录均为 0，因此真实文件导入→人工复核→问题检索仍未实测，不能标记真实资料检索验收通过。
+
+授权脚本的本机等待期由 5 分钟延长至 15 分钟，并同步用户说明；PKCE、单次 state、只读 scope 与账号校验不变。运行 `node --import tsx --test tests/google-drive-auth.test.ts tests/google-drive-library.test.ts tests/google-drive-service.test.ts`：29/29 通过，涵盖已复核才检索、范围隔离、撤回/源变更/授权失效停止使用。此部分为假上游与合成数据，真实 AI、实时语音与目标手机未测试。
+
+## 2026-11-11：Drive 只读授权前复核
+
+运行 `node --import tsx --test tests/google-drive-auth.test.ts tests/google-drive-library.test.ts tests/google-drive-service.test.ts`：**29/29 通过**。涵盖账号约束、PKCE/state/只读 scope、Windows DPAPI 合成凭证、待复核不检索、案例/组织与复核权限、撤回/变更/故障时停止使用、版本快照及服务端请求校验。仅使用合成数据和假 Google 响应，不代表真实 OAuth 或真实资料导入验收。未调用付费 AI 或发送邮件；保持 mock、dry_run 与 8/40/160。
+
+## 2026-11-10：指定 Google 账号与运行时校验
+
+按用户最新账号约定，在本机私有配置中固定目标 Google 邮箱。首次授权、已保存凭证读取、刷新及缓存复用共同核对身份；错误或未标明账号的凭证在请求 Google 前被拒绝，`--account` 不能覆盖不同的项目账号约束。新增回归先复现“错误账号仍会刷新 token”，修正后 `tests/google-drive-auth.test.ts` 与 `tests/google-drive-service.test.ts` **12/12 通过**，另覆盖项目账号配置缺失及命令行覆盖拒绝；类型、lint 与差异检查通过。均为假 Google HTTP／合成凭证；没有付费 AI 或邮件。
+
+只读 profile 已核实 Codex Google Drive 连接器匹配用户指定账号；本机 Demo 凭证存储检查为未保存授权。原本机授权流程已超时，正在按指定账号重新发起，仍不能标记 Demo OAuth 已完成。账号约定另保存在 Git 仓库外的固定交接目录，不改写历史来源、收件人、费用账本或业务身份。其他服务的 API 密钥归属未逐项核实，不声称跨服务授权全部更换；继续 mock／dry_run、Drive 默认关闭及 $8／$40／$160。
+
+## 2026-11-10：Google Drive 只读资料接入（离线／假上游）
+
+基线为已合并 PR #7 的 `main` 提交 `2c72179568359552900c27c0a9c62fd48cc8ffe3`，本轮分支 `codex/google-drive-reference-20261110`。现有 `next-env.d.ts` 开发生成路径改动保留；未提交、推送或部署。没有读取业务数据库或用户凭证明文，没有调用真实 Google、付费 AI 或邮件服务。
+
+- `npm test`：最终 **366/366 通过，0 跳过**。新增 35 项覆盖 Desktop OAuth／PKCE／state／严格只读 scope／预期账号核对、分页及不完整目录、格式与流式响应上限、已分配 reviewer 权限、case／组织范围、公共及跨组织隔离、导入前后版本、并发撤回／重新批准／权限撤销、批准快照、故障状态与共享检索来源。记录 `tmp/google-drive-unit-final-20261110.log`。
+- Windows CurrentUser DPAPI：实际写入、解密一份随机合成凭证，断言密文不含合成 token／secret，结束清除该合成文件。没有读取原有凭证；这是本机存储验证，不是 Google 授权验证。
+- `npm run test:e2e`：最终 **70/70 通过，0 跳过**。新增 Drive 4 项包含未授权真实状态、隔离 API 顾问拒绝，以及 1440／390px 的假 Google 路由目录→导入→复核→组织范围批准→问题检索→逻辑删除；保持原图片／视频资料与滚动回归。记录 `tmp/google-drive-e2e-final-20261110.log`，截图 `tmp/validation/google-drive/drive-1440.png` 和 `drive-390.png`。浏览器视口不算实体手机。
+- `npm run typecheck`、`npm run lint`、`git diff --check`：通过。`npm run build` 默认 Turbopack：通过，包含 `/api/google-drive`。构建显式 mock／dry_run／Drive off／8-40-160，结束恢复原生成类型文件字节；记录 `tmp/google-drive-build-default-20261110.log`。
+- 初次浏览器启动因本机缺少 Playwright Chromium 1248 失败；按既有测试依赖安装测试浏览器后重跑。首轮界面回归另发现新旧列表名称的模糊定位、上传标题被新面板下移，以及新测试对 React 开发期双 effect／重复文本的定位过严；修正面板位置和可访问名称及测试定位，受影响 15 项重跑通过，随后全套 70 项通过。可选 `build -- --webpack` 因本机内建 global-not-found 相对路径解析失败，标准 `npm run build` 通过；未修改依赖或产品构建配置来掩盖该失败。
+- 独立只读复查未发现剩余确定性 P0／P1 阻断；真实 Google 同意、清单、内容导入、refresh token 刷新及实际源文件变化仍待执行。初始路径 `D:\Google OAuth JSON` 未有客户端 JSON，用户随后确认尚未创建；正在 Charles 指定账号下手动配置 Google Cloud。不能把插件可读或模拟测试通过记成 Demo 已连接。
+
+Drive 资料先经 Charles 复核，客户问题只参与本地排序，未知不填事实，原报告不可变。当前实时语音仍使用建连时的知识快照，本轮未变更逐响应来源协议，也未执行真实 AI、语音或目标手机验收。每案例 $8／UTC 每天 $40／每月 $160、费用历史、收件人与顾问／Charles 审批顺序和邮件 dry-run 保持。详细流程见 [google-drive.md](google-drive.md)。
+
 ## 2026-11-10：同步最新本地帮助流程至 PR #7
 
 本次在 `codex/demo-sync-20261104` 上同步 11 月 6 日的帮助意图、客户三步说明及对应测试／文档，基线为 `64a725ec7f13120c0e70b54428dfe02d67a29466`。继续使用 [PR #7](https://github.com/ovo0809/AconGlobalBot/pull/7)，不合并 main、不部署、不启动或操作现有业务 Demo。
@@ -656,3 +719,58 @@ PDF 使用嵌入的 Noto Sans CJK SC。自动生成的普通／长报告已用 P
 未执行：真实连续多轮音频、真实 Gemini 成本／延迟／质量、目标手机回声与打断、真实断网重连、麦克风硬件、受控 HTTPS 代理、真实邮件服务和真实收件人投递。浏览器 SpeechSynthesis 重播不计作实时语音通过。
 
 仍待甲方：未复核草稿是否允许实际发送、正式语言范围、原始音频留存政策、Charles 批准的业务规则、脱敏案例及独立业务验收。
+
+## 2026-12-11：已复核资料应用离线审查
+
+详见 [专项检查记录](knowledge-readiness-audit-2026-12-11.md)。当前工作树的 188 项相关回归全部通过（128+60），真实网络被测试预加载器阻止，另运行合成创建案例／访谈／结束／后台报告全流程，付费用量记录为零。实际已批准上传资料有两份，其中一份因来源案例已删除正确排除；配置数据库尚无 drive_documents。研究已读不等于 Demo 已批准。
+
+新增探索发现：带主题的“照护安排还不知道”被 mock 保存为有值事实，报告误称已有安排；跨主题回答的记忆与 mock 持久事实不一致；口语同义查询有词面检索漏召回。现有回归通过不能覆盖这些新失败。PDF 三页已实际渲染检查，无明显乱码／截断，业务内容不通过。未修改应用代码，未运行真实 API、真机或浏览器 E2E；保持 mock、dry_run 和 $8/$40/$160。
+
+## 2026-12-11：上述实测问题的最小修复与同例重测
+
+实现：lib/interview.ts 的 mock 解析现在区分字段级未知／拒答与局部条款未知；新增 collectMockFacts 从最终客户原文逐字段解析，不从脱敏规划记忆推导事实。明确金额仍要求同句数值／币种／周期；字符串恢复原文子串。lib/service.ts 在每次 mock 回答（包括已无下一问时）保存支持的字段，保留已知／人工确认事实，分歧保留来源并标冲突；澄清标志限当前字段。lib/knowledge.ts 增加四主题有限口语别名加分，必须有片段正文主题证据，原批准过滤和引用不变。没有新增模型请求或依赖。
+
+回归先失败再修复：事实及同例服务测试修复前 2/2 失败；检索新增回归修复前 2 失败。最终相关 197/197 通过，0 失败／跳过；npm run typecheck、npm run lint、所改源文件 git diff --check 通过。新增 tests/grounded-mock-regression.test.ts 共6项，包含原例全链路、未知／局部未知、来源原文、确认保护、金额冲突、跨字段澄清、双句互补照护及口语目标。既有服务测试关于“只存 goal”的旧断言随本次明确要求更新为“按可支持分句保存字段”；规划记忆本身仍不等于保存事实。
+
+独立审阅发现的新增边界（互补句误冲突、跨字段“确认”、照顾关系、全角原文）已补回归并修复。此前已有的“没有保险”在 demo 分析中可能被当作可用安排的否定语义问题未在本次修复，不能据此宣称全量业务语义验收通过；下一轮需独立复现与修复，真实 AI／语音也未验收。
+
+相同三条合成回答重测结果：existing_ltc=unknown/null；目标时间“明年开始”、预算500 USD/month、回国养老偏好分别保存且有最终消息来源。后续拒答不抹掉已经陈述的500预算，原拒答消息保留且不继续追问。报告不再写“已陈述存在照护安排”，已知时间不再列待补充。实际已批准资料的口语查询从0提升到3片段；无关量子计算仍0。该本机检索只读，不修改生产资料。
+
+证据目录 tmp/knowledge-audit-20261211：保留 workflow.json / workflow-report.pdf / probes.json 修复前原件，新增 workflow-after.json / workflow-report-after.pdf / probes-after.json、regression-after.tap 与 fix-verification.json。修复后3页PDF全部渲染目视检查通过，无明显乱码、截断或重叠；这是原例模拟内容验收，不代表通用保险业务判断通过。隔离案例故意无知识资料以单测事实链路；本机批准资料检索单独验证。
+
+费用：合成服务 ai_usage_calls=0；测试进程预加载 no-network，假上游测试无真实外部请求。保持 mock/mock/mock、dry_run、$8/$40/$160，Drive研究继续暂停。未改旧报告／真实客户数据、未批准研究资料、未发送邮件、未提交或部署。
+
+## 2026-12-11：明确没有保险的报告误判修复（接续同日资料审查）
+
+修复此前留下的否定语义问题。仅修改 lib/report.ts 的 demo 报告分析：usable 的有来源陈述不再直接等于存在保单。coverageState 按人寿、长期护理、伤残收入的字段及分句判断明确否定、可沿用的存在陈述、需澄清表达；其他险种的否定和保额／保单号／等待期等细节的否定不会清空已陈述的保单。明确没有时保留原值、reported_unverified 状态及来源，生成相应缺口讨论；不再写“已陈述存在”，不要求提供不存在保单的细节，不据此自动推荐产品。双重否定、已测存在性不确定／相互矛盾表达不选择任一结论。
+
+新增 tests/report-coverage-negation.test.ts 三组回归（含多组输入）：修复前3/3失败，修复后全部通过；涵盖没有保险、没买保险、未投保、保险还没买、繁体否定、不同险种和保单细节隔离，以及不确定／双重否定／矛盾表达。之前197项和新增3项共200/200通过，0失败／跳过。npm run typecheck、npm run lint、git diff --check通过。测试预加载 tmp/knowledge-audit-20261211/no-network.mjs，未触达真实付费服务。
+
+完整合成服务流程在修复前后各执行一次：创建“无保险语义测试（合成）”→选择LTC→明确目标／明年开始／500美元每月／回国养老→声明没有长期护理、人寿、伤残收入保险→结束→后台报告→PDF。两次对话文本一致、三份否定事实原文与状态一致；修复后人寿和LTC不再判已有安排，DI同样保留否定语义；后续问题不再要求现有保单细节。两次均使用独立临时数据库，无真实客户数据写入；修复后ai_usage_calls=0。
+
+证据：tmp/coverage-negation-20261211/ 下 before.tap、after.tap、before.json/pdf、after.json/pdf、verification.json、typecheck.log、lint.log。修复后PDF为3页，已用Poppler渲染并实际逐页检查，未见明显乱码、重叠、截断。保留前后文件，不修改历史正式报告。
+
+此记录取代上一节“否定语义未修”的当前状态，但不删除历史审查证据。结论仅适用于已测模拟规则；有限语言模式不是任意自然语言准确率，真实模型／语音／手机验收未执行。费用仍$8/$40/$160、mock、dry_run；Drive读取保持暂停，不发送邮件、不批准新资料、不部署。
+
+## 2026-12-14 本地性能对照
+
+用 Node 24.19.0 在本机运行 `node --import tsx tests/performance.ts`。基线取本轮修改前的工作区，含此前未提交的修复。前后版本各启动三个独立进程，顺序为前后、后前、前后。每项预热 10 次，热检索取 100 次，历史读取和小列表各 60 次，大列表 30 次。下表为三轮中位数的中位数，单位毫秒。冷启动每进程只测 1 次，受文件缓存等影响较大。
+
+| 本地合成负载 | 改前 | 改后 | 比值 |
+| --- | ---: | ---: | ---: |
+| 首次读取 60 份共 487,140 字节文本 | 115.444 | 107.543 | 1.07× |
+| 同版资料、变化问题的 loadKnowledge | 12.9916 | 0.0498 | 260.9× |
+| 额外 50,000 条其他案例消息下，单案例 SQL 查询与反序列化 | 11.9840 | 0.0216 | 554.8× |
+| 初始顾问工作区 bootstrap 和 JSON 解析 | 1.0980 | 0.8915 | 1.23× |
+| 额外 2,000 个客户和案例、50,000 条消息的同一工作区调用 | 53.9014 | 28.7695 | 1.87× |
+
+- 计时不含浏览器绘制、网络、OAuth、语音或模型。测试使用临时 SQLite、模拟配置、离线知识源和 dry-run。热检索包含四主题和无匹配查询，按轮次变化数字后缀。20 种问法分别走公开快照及直接排序路径，前后版本深比较 40/40 一致，包括多行、转义、表情、全角、英文和没有匹配的输入。已加入快照过期及返回值污染回归测试。
+- SQLite 新增消息案例、案例客户、归属及复核索引。旧库下次初始化会创建索引，需要额外磁盘和首次建索引时间。本轮没有打开业务数据库。GitHub／本地快照用按对象生命周期释放的内存索引，首次构建有额外内存开销。私有上传和 Drive 仍按每次授权与批准状态读取，未缓存客户问题。
+- 本轮按 app、lib、scripts、public/audio 和 server.ts 的 72 份源码计算，统一 LF 并去末尾空白。11,275 行降为 11,272 行，945,153 字节降为 936,909 字节。增加基准与快照回归的测试代码另计。CSS 删除 246 条同选择器被覆盖的声明和 10 条旧界面规则。未达到整体百倍或源码减半。
+- 本地验收使用 `npm test`，396/396 通过。真实 API、目标手机、真实 Drive、真人复核未测。
+
+### 构建和界面验证
+
+`npm run lint`、`npm run typecheck`、`git diff --check` 通过。隔离副本的 `npm run build` 与 Playwright 开发服务首次启动受 Next.js 16.4.3 的安全提醒中断，一轮出现本机连接被拒绝。未更改依赖或关闭检查，重新运行后构建通过，`npm run test:e2e` 中 cases、demo、google-drive、knowledge、navigation、private-ui、voice 共 33/33 通过。上线前需单独核实并处理该提醒。
+
+对比 CSS 清理前后的 12 张合成截图，11 张字节一致。剩下一张顾问桌面页的差异位于按时间生成的 Mike 编号及相邻标签，已目视核对。浏览器使用合成麦克风及手机视口。检查记录在本机 `tmp/perf-1214/` 的 full.log、e2e-css.log、build-css-retry.log、before-css 和 after/docs/screenshots。

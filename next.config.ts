@@ -3,7 +3,7 @@ const config: NextConfig = {
   serverExternalPackages: ['pdfkit', 'ws'],
   // Database, retrieval caches and credentials are runtime state, never deployment assets.
   outputFileTracingExcludes: {
-    '*': ['./data/**/*', './tmp/**/*', './output/**/*', './.env', './.env.*'],
+    '*': ['./data/**/*', './tmp/**/*', './output/**/*', './.env', './.env.*', '**/*.dpapi', '**/client_secret*.json'],
   },
   async headers() {
     return [{ source: '/:path*', headers: [

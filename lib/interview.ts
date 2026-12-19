@@ -6,7 +6,7 @@ import { factLabels } from './report-labels';
 export const INTERVIEW_QUESTIONS = {
   goal: '这次最想先解决什么？',
   horizon: '您大概希望什么时候开始安排？',
-  dependents: '家里谁最依赖您的收入？',
+  dependents: '这份保障主要希望照顾谁？',
   state: '您目前居住在哪个州？',
   employment: '您目前做什么工作？',
   income: '收入大约多少？请带上币种和每月或每年。',
@@ -18,9 +18,9 @@ export const INTERVIEW_QUESTIONS = {
   existing_di: '目前有哪些收入中断或伤残保障？',
   existing_ltc: '针对照护，您已经做了哪些准备？',
   budget: '不影响日常生活的话，您愿意留出多少预算？请带上币种和按月或按年。',
-  liquidity: '您对随时取用资金有哪些需要？',
+  liquidity: '这笔钱里，有没有近期必须留出来备用的部分？',
   retirement: '退休方面，您目前有哪些安排？',
-  care: '如果以后需要别人照顾，您最希望怎样安排？',
+  care: '如果以后需要照护，您更希望在哪里生活？',
 } as const;
 
 /** Shared conversation policy; it guides questioning, never relaxes evidence validation. */
@@ -34,6 +34,8 @@ export const INTERVIEW_CONVERSATION_RULES = [
   '客户不知道保单是否包含某项责任时，保留“已有保险”和“不清楚责任”两部分；不要接着追问这项责任的给付期、等待期、报销方式等未知细节，留给顾问看保单核对。',
   '客户明确给了“大概、明年、20年”等程度的答案时，保留其粗略程度，不再问“这是准确值还是估算”“是具体日期还是大致时间”。只有缺失信息确实影响目标时才补充一次；不要为了数据格式要求客户重说整句。',
   '金额不清时只问缺的币种或周期等关键部分，不重问已经说清的数值；缺少来源依据的数值不得计算或拼接成已保存事实。不同用途、币种、月年周期或不同时间的数字不是自动矛盾；客户明确更正时核对新说法，保留旧来源交给顾问。',
+  '先了解目标、用钱时间和应急安排，不从产品清单倒推问题。已说清退休时间、备用资金或照护地点就复用；只有对应缺口确实影响客户目标才问。客户说的收益数字含义不清时，可问“您指的是随时能用的钱，还是将来的收入安排？”不要让客户解释 PIV、MVA 等专业术语。',
+  '照护先理解客户想在哪里生活和由谁协助，已有保险但责任未知时留给顾问核对，不继续盘问未知条款。营销奖励、收入计算价值、旧版宣传和其他案例不等于客户可支用现金或本人的保障；税务、具体给付和保证条件交给顾问核实，不自动采用研究资料为已批准知识。',
   '听不清时说明自己没听清哪一小段，不笼统责怪客户；“谢谢”“再见”“先到这里”“还有多少问题”要先回应其意图，不能当成收入、债务等事实，更不能忽略后机械问下一题。',
   '客户问为什么要问当前问题时，只简短说明这项信息如何帮助顾问理解其目标，允许不知道、不愿提供或跳过，不追加新问题。客户要求顾问或人工时，提示点击现有“结束对话”并交还设备；帮助、解释或交还顾问的意图不是客户的财务目标，不得提取为事实。不要自动结束、承诺回拨或创建不存在的服务。',
   '目标、相关现状和主要限制已清楚，或剩余项目未知／拒答／已补问过，就简短总结已知与待核对内容，邀请客户补充或点击结束交还顾问。结束不代表全部资料齐全；不要新增产品建议，不在总结后再顺带开新题。客户想停止时立即停止提问，提示结束按钮，不宣称系统已经关闭音频或生成报告。',
@@ -57,16 +59,11 @@ export interface InterviewContext {
   caseId: string | null;
   entryType: Category;
   clientRecord: { state: string | null; language: string | null };
-  knownFacts: Array<{
+  knownFacts: Array<Pick<ProfileField, 'value' | 'currency' | 'period' | 'factStatus' | 'sourceMessageIds'> & {
     key: InterviewFactKey;
-    value: string | number | null;
-    currency: string | null;
-    period: string | null;
-    factStatus: ProfileField['factStatus'];
-    sourceMessageIds: string[];
     sourceKind: 'customer' | 'advisor' | 'synthetic' | 'mixed' | 'unsourced';
   }>;
-  transcript: Array<{ id: string; role: Message['role']; text: string }>;
+  transcript: Array<Pick<Message, 'id' | 'role' | 'text'>>;
   transcriptMemory: Array<{
     key: InterviewFactKey;
     sourceMessageIds: string[];
@@ -97,15 +94,23 @@ export interface InterviewTurn {
   knowledgeRefs?: string[];
 }
 
-const FACT_KEYS = Object.keys(INTERVIEW_QUESTIONS) as InterviewFactKey[];
+export const FACT_KEYS: readonly InterviewFactKey[] = Object.keys(INTERVIEW_QUESTIONS) as InterviewFactKey[];
 const FACT_KEY_SET = new Set<string>(FACT_KEYS);
-const AMOUNT_KEYS = new Set<InterviewFactKey>(['income', 'expenses', 'debt', 'reserve', 'assets', 'budget']);
+export const AMOUNT_KEYS: ReadonlySet<InterviewFactKey> = new Set<InterviewFactKey>(['income', 'expenses', 'debt', 'reserve', 'assets', 'budget']);
 const CURRENCIES = ['USD', 'CNY', 'CAD', 'EUR', 'HKD'] as const;
 const PERIODS = ['month', 'year', 'once'] as const;
-const OUTPUT_STATUSES = ['reported_unverified', 'unknown', 'declined', 'conflicting'] as const;
-const ALL_FACT_STATUSES: ProfileField['factStatus'][] = ['confirmed', 'reported_unverified', 'unknown', 'declined', 'conflicting'];
+export const OUTPUT_STATUSES = ['reported_unverified', 'unknown', 'declined', 'conflicting'] as const;
+const ALL_FACT_STATUSES: ProfileField['factStatus'][] = ['confirmed', ...OUTPUT_STATUSES];
 const UNKNOWN_EVIDENCE_PATTERN = /(不知道|不曉得|未知|不清楚|需要补充|需要補充|暂时没定|暂时未定|暂未确定|还没决定|还没有决定|尚未确定|暫時沒定|暫時未定|暫未確定|還沒決定|還沒有決定|尚未確定|unknown)/i;
-const DECLINED_EVIDENCE_PATTERN = /(不愿提供|不願提供|不愿回答|不願回答|拒答|跳过|跳過|declined)/i;
+const DECLINED_EVIDENCE_PATTERN = /(不愿提供|不願提供|不愿回答|不願回答|不想说|不想說|不想回答|不方便透露|不方便说|不方便說|暂时不说|拒答|跳过|跳過|declined)/i;
+
+/** Exact conversational abstentions; never infer refusal from a longer mixed answer. */
+function shortAbstention(text: string): 'unknown' | 'declined' | null {
+  const answer = text.trim().replace(/[。.!！?？\s]+$/g, '').replace(/^(?:我|这个|這個|这项|這項)(?:也|还|還)?/, '');
+  if (new RegExp(`^(?:${UNKNOWN_EVIDENCE_PATTERN.source}|还没想好|還沒想好|没想好|沒想好|不确定|不確定)$`, 'i').test(answer)) return 'unknown';
+  if (new RegExp(`^(?:${DECLINED_EVIDENCE_PATTERN.source}|不想说|不想說|不想回答|不方便透露|不方便说|不方便說|暂时不说)$`, 'i').test(answer)) return 'declined';
+  return null;
+}
 
 export const INTERVIEW_SCHEMA = {
   type: 'object',
@@ -166,7 +171,7 @@ function pureInterviewControlKind(value: string): InterviewControlKind | null {
   return null;
 }
 
-function redactPII(text: string): string {
+export function redactPII(text: string): string {
   return text
     .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, '[email removed]')
     .replace(/(?:\+?\d[\s().-]*){7,}/g, '[phone removed]')
@@ -174,7 +179,7 @@ function redactPII(text: string): string {
     .slice(0, 2_000);
 }
 
-function validateInputScope(input: InterviewInput): { caseId: string | null; finalMessages: Message[]; extractableUserById: Map<string, Message>; allFinalUserById: Map<string, Message> } {
+function validateInputScope(input: InterviewInput) {
   const caseIds = new Set(input.messages.map((message) => message.caseId));
   if (caseIds.size > 1) throw new Error('Interview context cannot mix messages from different cases.');
   const caseId = input.caseRecord?.id ?? [...caseIds][0] ?? null;
@@ -182,9 +187,6 @@ function validateInputScope(input: InterviewInput): { caseId: string | null; fin
   const finalMessages = input.messages.filter((message) => message.final);
   const finalUserMessages = finalMessages.filter((message) => message.role === 'user');
   const allFinalUserById = new Map(finalUserMessages.map((message) => [message.id, message]));
-  const extractableUserById = new Map(finalUserMessages
-    .filter((message) => messageSource(message) !== 'advisor' && !pureInterviewControlKind(message.text))
-    .map((message) => [message.id, message]));
   const factKeys = new Set<string>();
   for (const fact of input.facts) {
     if (!FACT_KEY_SET.has(fact.key) || factKeys.has(fact.key)) throw new Error('Interview facts contain an invalid or duplicate key.');
@@ -193,7 +195,7 @@ function validateInputScope(input: InterviewInput): { caseId: string | null; fin
     if (fact.sourceMessageIds.some((id) => !allFinalUserById.has(id))) throw new Error(`Fact ${fact.key} references a non-final, non-user, or out-of-case message.`);
     if (fact.value !== null && fact.sourceMessageIds.length === 0) throw new Error(`Fact ${fact.key} has a value without a user-message source.`);
   }
-  return { caseId, finalMessages, extractableUserById, allFinalUserById };
+  return { caseId, finalMessages, finalUserMessages, allFinalUserById };
 }
 
 function topicForAssistantText(text: string): InterviewFactKey | null {
@@ -202,7 +204,7 @@ function topicForAssistantText(text: string): InterviewFactKey | null {
   const topicPatterns: Partial<Record<InterviewFactKey, RegExp>> = {
     goal: /(最想|最希望|最在意|主要想|先解决).{0,12}(什么|哪件|事情|问题)|今天.{0,8}(处理|解决).{0,5}(什么|哪件)/i,
     horizon: /(什么时候|何时|大概多久|时间安排|计划何时).{0,8}(开始|安排|准备)?/i,
-    dependents: /(谁|哪些人).{0,10}(依赖|需要照顾|靠您的收入)|家里.{0,10}(照顾谁|哪些开销)/i,
+    dependents: /(谁|哪些人).{0,10}(依赖|需要照顾|靠您的收入)|家里.{0,10}(照顾谁|哪些开销)|保障.{0,10}照顾谁/i,
     state: /(住|居住).{0,8}(哪个州|哪一州|什么州)|所在州/i,
     employment: /(做什么工作|从事什么|职业是什么|工作稳定|收入稳定吗)/i,
     income: /(收入|工资|薪资|薪水).{0,10}(多少|币种|每月|每年)/i,
@@ -214,9 +216,9 @@ function topicForAssistantText(text: string): InterviewFactKey | null {
     existing_di: /(伤残|失能|收入中断|收入保障).{0,10}(保障|保险|安排)/i,
     existing_ltc: /(长期照护|长期护理|照护).{0,10}(保障|保险|准备|安排)/i,
     budget: /(预算|愿意留出|愿意投入|负担).{0,10}(多少|币种|每月|每年)/i,
-    liquidity: /(流动性|随时取用|取用资金|用钱).{0,10}(需要|安排|要求)/i,
+    liquidity: /(流动性|随时取用|取用资金|用钱).{0,10}(需要|安排|要求)|这笔钱.{0,20}(备用|应急)/i,
     retirement: /(退休).{0,12}(计划|收入|时间|来源|安排)/i,
-    care: /(以后|将来|未来).{0,8}(需要照顾|有人照顾)|希望.{0,10}(怎么|怎样|哪里).{0,5}(照顾|照护)/i,
+    care: /(以后|将来|未来).{0,8}(需要照顾|有人照顾)|希望.{0,10}(怎么|怎样|哪里).{0,5}(照顾|照护|生活)/i,
   };
   for (const candidate of candidates) {
     const normalized = normalize(candidate);
@@ -230,10 +232,14 @@ function topicForAssistantText(text: string): InterviewFactKey | null {
   return null;
 }
 
+function questionParts(text: string): string[] {
+  return text.split(/[，,；;。！？!?]|以及|另外|还有/).filter(part => /什么时候|何时|多少|什么|哪(?:个|一|些|里)|谁|怎样|怎么|是否|有没有|能否|可以.*吗/.test(part));
+}
+
 type TranscriptMemoryItem = InterviewContext['transcriptMemory'][number];
 
 const memoryAnchorPattern: Record<InterviewFactKey, RegExp> = {
-  goal: /目标|最在意|最想|希望|想要|主要想|先解决|(?:我|我们|这次)想/i,
+  goal: /目标|最在意|最想|希望|想要|主要想|先解决|(?:我|我们|这次)想|(?:怕|担心).{0,16}(?:不在了|去世|身故)/i,
   horizon: /明年|今年|后年|年内|个月后|年后|什么时候|何时|开始安排|开始准备|时间/i,
   dependents: /孩子|子女|父母|配偶|家人|家庭责任|依赖|负担|照顾谁/i,
   state: /居住|住在|所在州|哪个州|哪一州/i,
@@ -245,15 +251,15 @@ const memoryAnchorPattern: Record<InterviewFactKey, RegExp> = {
   assets: /资产|存款|投资账户|可支配资金/i,
   existing_life: /人寿|寿险|life insurance/i,
   existing_di: /伤残|失能|收入中断|收入保障|disability/i,
-  existing_ltc: /长期照护|长期护理|long.?term care/i,
+  existing_ltc: /长期照护|长期护理|照护安排|护理安排|long.?term care/i,
   budget: /预算|愿意留出|愿意投入|能负担/i,
-  liquidity: /流动性|随时取用|取用资金|随时用钱/i,
+  liquidity: /流动性|随时取用|取用资金|随时用钱|这笔钱.{0,16}(应急|备用)|近期.{0,12}用钱/i,
   retirement: /退休/i,
   care: /照顾|照护|护理|养老院|留在家里|在家养老|家人.{0,4}协助|专业(?:护理)?人员|护理机构|照护机构|(?:希望|想|打算|计划|最好).{0,8}在家/i,
 };
 
 const memoryAnsweredPattern: Record<InterviewFactKey, RegExp> = {
-  goal: /(我|我们|这次).{0,4}(想|希望|最在意|主要想)|目标是|先解决/i,
+  goal: /(我|我们|这次).{0,4}(想|希望|最在意|主要想)|目标是|先解决|(?:怕|担心).{0,16}(?:不在了|去世|身故)/i,
   horizon: /(明年|今年|后年|年内|\d+\s*(?:个)?月后|\d+\s*年后).{0,8}(开始|安排|准备)?|(?:开始|安排|准备).{0,8}(明年|今年|后年|年内)/i,
   dependents: /(孩子|子女|父母|配偶|家人).{0,12}(依赖|需要|照顾|承担|负担)|不想让.{0,10}(孩子|家人).{0,8}(承担|负担)/i,
   state: /(住在|居住在|所在州是).{0,12}/i,
@@ -267,15 +273,25 @@ const memoryAnsweredPattern: Record<InterviewFactKey, RegExp> = {
   existing_di: /(有|没有|已有|已经有|公司提供).{0,8}(伤残|失能|收入中断|收入保障)|(?:伤残|失能|收入中断|收入保障).{0,8}(?:保险|保障).{0,5}(?:我)?(?:有|没有|已有|还在)/i,
   existing_ltc: /(有|没有|已有|已经有|公司提供).{0,8}(长期照护|长期护理)|(?:长期照护|长期护理).{0,8}(?:保险|保障).{0,5}(?:我)?(?:有|没有|已有|还在)/i,
   budget: /(预算|愿意留出|愿意投入|能负担).{0,12}(\d|没有|暂不)/i,
-  liquidity: /(需要|希望|要).{0,10}(随时取用|流动性|随时用钱)|(?:随时取用|流动性).{0,10}(需要|要求)/i,
+  liquidity: /(需要|希望|要).{0,10}(随时取用|流动性|随时用钱)|(?:随时取用|流动性).{0,10}(需要|要求)|这笔钱.{0,16}(?:留|用于|用来).{0,10}(?:应急|备用)|近期.{0,8}(?:需要|不需要)用钱/i,
   retirement: /(计划|准备|希望).{0,10}退休|退休.{0,10}(收入|时间|来源|安排|账户|\d)/i,
-  care: /(希望|想|打算|计划|最好).{0,16}(留在家里|在家(?:里)?|在家养老|养老院|由家人|家人.{0,4}协助|专业(?:护理)?人员|护理机构|照护机构)|(?:留在家里|在家(?:里)?).{0,8}(?:接受)?(?:照顾|照护|养老|由家人协助)|(?:在家养老|养老院|由家人|家人.{0,4}协助|专业(?:护理)?人员|护理机构|照护机构)/i,
+  care: /(希望|想|打算|计划|最好).{0,16}(留在家里|在家(?:里)?|回国养老|在家养老|养老院|由家人|家人.{0,4}协助|专业(?:护理)?人员|护理机构|照护机构)|(?:留在家里|在家(?:里)?).{0,8}(?:接受)?(?:照顾|照护|养老|由家人协助)|(?:在家养老|养老院|由家人|家人.{0,4}协助|专业(?:护理)?人员|护理机构|照护机构)/i,
 };
 
 function transcriptMemory(finalMessages: Message[]): TranscriptMemoryItem[] {
   const remembered = new Map<InterviewFactKey, TranscriptMemoryItem>();
-  for (const message of finalMessages) {
+  for (const [index, message] of finalMessages.entries()) {
     if (message.role !== 'user' || messageSource(message) === 'advisor' || pureInterviewControlKind(message.text)) continue;
+    const abstention = shortAbstention(message.text);
+    const previous = finalMessages[index - 1];
+    // Only an adjacent, completed, same-session question disambiguates a bare answer.
+    const priorTopic = abstention && previous?.role === 'assistant' && previous.sessionId === message.sessionId
+      && !previous.interrupted && !previous.responseStatus && questionParts(previous.text).length <= 1
+      && (previous.text.match(/[？?]/g) ?? []).length === 1 ? topicForAssistantText(previous.text) : null;
+    if (abstention && priorTopic) {
+      remembered.set(priorTopic, { key: priorTopic, status: abstention, sourceMessageIds: [message.id], excerpt: redactPII(message.text) });
+      continue;
+    }
     const explicitMessageCorrection = /(更正|不对|确认|正确|应为|改为)/i.test(message.text);
     const scopedText = message.text.replace(/(?:，|,)?(?:但是|不过|可是|然而|(?<!不)但)/g, '。');
     const clauses = semanticClauses(scopedText).map(clause => clause.text);
@@ -350,8 +366,8 @@ function namedWhyTopic(text: string): InterviewFactKey | null {
 
 /** Exact local conversation controls are never stored as customer facts. */
 export function interviewControlReply(input: InterviewInput): string | null {
-  const { finalMessages } = validateInputScope(input);
-  const latest = finalMessages.filter(message => message.role === 'user' && messageSource(message) !== 'advisor' && (!input.sessionId || message.sessionId === input.sessionId)).at(-1);
+  const { finalUserMessages } = validateInputScope(input);
+  const latest = finalUserMessages.reverse().find(message => messageSource(message) !== 'advisor' && (!input.sessionId || message.sessionId === input.sessionId));
   if (!latest) return null;
   const text = latest.text.trim().replace(/[。.!！?？\s]+$/g, '');
   const controlKind = pureInterviewControlKind(text);
@@ -400,10 +416,8 @@ function partialAmountQuestion(key: InterviewFactKey, excerpt: string): string {
   if (numbers.length !== 1) return `关于${factLabels[key]}，这几个金额中，哪一个是目前要记录的金额？不确定也可以先跳过。`;
   const hasCurrency = detectedCurrencies(excerpt).length === 1;
   const hasPeriod = detectedPeriods(excerpt).length === 1;
-  const missing: string[] = [];
-  if (!hasCurrency) missing.push('币种');
-  if (!hasPeriod) missing.push(['debt', 'reserve', 'assets'].includes(key) ? '是否为当前余额' : '每月还是每年');
-  return `关于${factLabels[key]}，还缺${missing.join('和')}，可以补充吗？不确定也可以先跳过。`;
+  const missing = !hasCurrency ? '币种' : !hasPeriod ? (['debt', 'reserve', 'assets'].includes(key) ? '是否为当前余额' : '每月还是每年') : '金额的含义';
+  return `关于${factLabels[key]}，还缺${missing}，可以补充吗？不确定也可以先跳过。`;
 }
 
 export function buildInterviewContext(input: InterviewInput): InterviewContext {
@@ -419,12 +433,20 @@ export function buildInterviewContext(input: InterviewInput): InterviewContext {
   const focusTopics = orderFor(input.entry);
   const memory = transcriptMemory(finalMessages);
   const memoryByKey = new Map(memory.map(item => [item.key, item]));
+  const factsByKey = new Map(input.facts.map((fact) => [fact.key, fact]));
   const finalMessageIndex = new Map(finalMessages.map((message, index) => [message.id, index]));
+  // A refusal pauses even conflict clarification, but does not clear the saved conflict.
+  for (const item of memory) {
+    if (item.status !== 'unknown' && item.status !== 'declined') continue;
+    const latestMemory = Math.max(...item.sourceMessageIds.map(id => finalMessageIndex.get(id) ?? -1));
+    const fact = factsByKey.get(item.key);
+    const latestFact = Math.max(-1, ...(fact?.sourceMessageIds.map(id => finalMessageIndex.get(id) ?? -1) ?? []));
+    if (latestMemory >= latestFact && !deferredTopics.includes(item.key)) deferredTopics.push(item.key);
+  }
   const answeredTopics = [...new Set([
     ...input.facts.map((fact) => fact.key as InterviewFactKey),
     ...memory.filter(item => item.status !== 'partial').map(item => item.key),
   ])];
-  const factsByKey = new Map(input.facts.map((fact) => [fact.key, fact]));
   const clientState = knownClientState(input.knownClient?.state);
   let missingPriorityItems: InterviewContext['missingPriorityItems'] = [];
 
@@ -461,7 +483,9 @@ export function buildInterviewContext(input: InterviewInput): InterviewContext {
         ? partialAmountQuestion(key, remembered.excerpt)
         : wasAsked
           ? `关于${factLabels[key]}，我还没听到明确答案，可以再说一点吗？不确定也可以先跳过。`
-          : INTERVIEW_QUESTIONS[key],
+          : key === 'horizon' && input.entry === 'annuity'
+            ? '您大概从什么时候开始需要这笔收入？'
+            : INTERVIEW_QUESTIONS[key],
     });
   }
   // After the normal-question allowance, only an already identified clarification remains eligible.
@@ -547,9 +571,12 @@ export function nextInterviewTurn(input: InterviewInput): { reply: string; targe
 export function reconcileInterviewReply(input: InterviewInput, reply: string): string {
   const context = buildInterviewContext(input);
   const questionCount = (reply.match(/[？?]/g) ?? []).length;
+  const parts = questionParts(reply);
+  const hasQuestion = questionCount > 0 || /请.{0,8}(告诉|说|说明|补充)/.test(reply) && parts.length > 0;
   const topic = topicForAssistantText(reply);
   const conflictingTopics = new Set(context.knownFacts.filter(item => item.factStatus === 'conflicting').map(item => item.key));
   const terminalTopics = new Set<InterviewFactKey>([
+    ...context.conversationPlan.deferredTopics,
     ...context.knownFacts.filter(item => item.factStatus !== 'conflicting').map(item => item.key),
     ...context.transcriptMemory.filter(item => item.status !== 'partial' && !conflictingTopics.has(item.key)).map(item => item.key),
   ]);
@@ -557,7 +584,7 @@ export function reconcileInterviewReply(input: InterviewInput, reply: string): s
     message.final
     && message.role === 'assistant'
     && /(?:先总结|总结到这里|可以先到这里|点击结束|交还顾问)/.test(message.text));
-  if (questionCount > 1 || (questionCount > 0 && topic !== null && terminalTopics.has(topic)) || (questionCount > 0 && plannerAlreadySummarized)) {
+  if (questionCount > 1 || (hasQuestion && parts.length > 1) || (hasQuestion && topic !== null && terminalTopics.has(topic)) || (hasQuestion && plannerAlreadySummarized)) {
     return nextInterviewTurn(input).reply;
   }
   return reply;
@@ -606,7 +633,7 @@ const factAnchorPattern: Record<InterviewFactKey, RegExp> = {
   assets: /资产|存款|投资账户|可支配资金|asset/i,
   existing_life: /人寿|寿险|life insurance/i,
   existing_di: /伤残|收入中断|收入保障|失能|disability/i,
-  existing_ltc: /长期照护|长期护理|照护保险|护理保险|long.?term care/i,
+  existing_ltc: /长期照护|长期护理|照护保险|护理保险|照护安排|护理安排|long.?term care/i,
   budget: /预算|保费|愿意.{0,8}(?:花|付|投入)|budget/i,
   liquidity: /流动性|随时取用|取钱|提款|变现|liquidity/i,
   retirement: /退休|养老金|社保|401\s*\(?k\)?|\bira\b|retirement/i,
@@ -617,7 +644,7 @@ function anchoredKeys(text: string): InterviewFactKey[] {
   const keys = FACT_KEYS.filter((key) => factAnchorPattern[key].test(text));
   // Compound insurance names are not evidence about the embedded general topic.
   if (/伤残收入.{0,2}(?:保险|保障)|收入中断.{0,4}(?:保险|保障)|收入保障/i.test(text)) keys.splice(keys.indexOf('income'), keys.includes('income') ? 1 : 0);
-  if (/(?:长期照护|长期护理|照护|护理)(?:保险|保障)/i.test(text)) keys.splice(keys.indexOf('care'), keys.includes('care') ? 1 : 0);
+  if (/(?:长期照护|长期护理|照护|护理)(?:保险|保障|安排)/i.test(text)) keys.splice(keys.indexOf('care'), keys.includes('care') ? 1 : 0);
   // Willingness to pay a named debt or other amount is not itself an insurance budget.
   const namedOtherAmount = keys.some((key) => key !== 'budget' && AMOUNT_KEYS.has(key));
   if (keys.includes('budget') && namedOtherAmount && !/预算|保费/i.test(text)) keys.splice(keys.indexOf('budget'), 1);
@@ -725,11 +752,13 @@ function mentionsOnlyUnresolvedSubdetail(key: InterviewFactKey, text: string): b
   return Boolean(detail?.test(text));
 }
 
-function sourceSupportsKeyedStatus(key: InterviewFactKey, pattern: RegExp, sources: Message[]): boolean {
+function sourceSupportsKeyedStatus(key: InterviewFactKey, status: 'unknown' | 'declined', sources: Message[]): boolean {
+  const pattern = status === 'unknown' ? UNKNOWN_EVIDENCE_PATTERN : DECLINED_EVIDENCE_PATTERN;
+  const supportsStatus = (text: string) => pattern.test(text) || shortAbstention(text) === status;
   const clauses = sources.flatMap((message) => clausesForKey(key, message.text));
   if (!clauses.length) return false;
-  return clauses.some((text) => pattern.test(text))
-    && clauses.every((text) => pattern.test(text) && (exactNumberTokens(text)?.length ?? 0) === 0 && !mentionsOnlyUnresolvedSubdetail(key, text));
+  return clauses.some(supportsStatus)
+    && clauses.every((text) => supportsStatus(text) && (exactNumberTokens(text)?.length ?? 0) === 0 && !mentionsOnlyUnresolvedSubdetail(key, text));
 }
 
 /** Conservative deterministic extraction used when no cloud interview model is selected. */
@@ -747,8 +776,21 @@ export function parseGroundedAnswer(key: string, text: string, messageId: string
     confirmedBy: null,
     confirmedAt: null,
   };
-  if (new RegExp(`^(?:${UNKNOWN_EVIDENCE_PATTERN.source})$`, 'i').test(normalizedText)) return { ...base, value: null, factStatus: 'unknown' };
-  if (new RegExp(`^(?:${DECLINED_EVIDENCE_PATTERN.source})$`, 'i').test(normalizedText)) return { ...base, value: null, factStatus: 'declined' };
+  const abstention = shortAbstention(normalizedText);
+  if (abstention) return { ...base, value: null, factStatus: abstention };
+  const relevant = clausesForKey(key as InterviewFactKey, normalizedText);
+  // A named unknown/refusal applies only to its own field. Unknown policy details
+  // must not erase a positive statement that the policy itself exists.
+  const statuses = relevant.map(clause => {
+    const detailOnly = (['existing_life', 'existing_di', 'existing_ltc'].includes(key) && /(保额|條款|条款|期限|给付|給付|范围|範圍|责任|責任|包不包)/i.test(clause))
+      || (key === 'retirement' && /(账户|帳戶).{0,8}(余额|餘額)/i.test(clause));
+    if (detailOnly && /(?:我|我们|公司).{0,4}(?:有|提供)|已有|已经有|持有|购买了|投保了|买了/.test(clause)
+      && !/(?:没|不)(?:有|持有|买|投保)/.test(clause)) return null;
+    return DECLINED_EVIDENCE_PATTERN.test(clause) ? 'declined' as const : UNKNOWN_EVIDENCE_PATTERN.test(clause) ? 'unknown' as const : null;
+  });
+  if (statuses.length && statuses.every(status => status !== null)) {
+    return { ...base, value: null, factStatus: statuses.includes('declined') ? 'declined' : 'unknown' };
+  }
   if (!AMOUNT_KEYS.has(key as InterviewFactKey)) return base;
 
   const amountClauses = clausesForKey(key as InterviewFactKey, normalizedText).filter((clause) => (exactNumberTokens(clause)?.length ?? 0) > 0);
@@ -761,6 +803,75 @@ export function parseGroundedAnswer(key: string, text: string, messageId: string
   const currency = currencies[0];
   const period = periods[0];
   return { ...base, value, currency, period };
+}
+
+/** Mock-only grounded extraction, independent of the redacted planning memory. */
+export function collectMockFacts(message: Message, currentKey: string | null, existing: ProfileField[]): ProfileField[] {
+  if (message.role !== 'user' || !message.final || messageSource(message) === 'advisor' || pureInterviewControlKind(message.text)) return [];
+  const candidates: ProfileField[] = [];
+  // Preserve sentence punctuation long enough to exclude customer questions.
+  const statements = (message.text.match(/[^。！？!?；;\n]+[。！？!?；;\n]?/g) ?? []).filter(sentence => !/[？?]/.test(sentence));
+  const clauses = statements.flatMap(sentence => semanticClauses(sentence));
+  const correctionKeys = new Set(statements.filter(sentence => /(更正|正确|确认|应为|改为)/.test(sentence)).flatMap(sentence => {
+    const keys = [...new Set(semanticClauses(sentence).flatMap(clause => clause.keys))];
+    return keys.length === 1 ? keys : [];
+  }));
+  // Map normalized parser clauses back to their exact original substring.
+  const originalClause = (clause: string): string | null => {
+    let normalized = '';const offsets: number[] = [];let offset = 0;
+    for (const char of message.text) {
+      const value = char.normalize('NFKC');
+      normalized += value;for (let i=0;i<value.length;i++) offsets.push(offset);
+      offset += char.length;
+    }
+    offsets.push(message.text.length);
+    const target = clause.normalize('NFKC'), start = normalized.indexOf(target);
+    return start < 0 ? null : message.text.slice(offsets[start], offsets[start+target.length]);
+  };
+  for (const key of FACT_KEYS) {
+    const selected = clauses.filter(({ text, keys }) => {
+      if (key === 'care' && keys.includes('existing_ltc') && !memoryAnsweredPattern.care.test(text)) return false;
+      // A preference such as "我希望回国养老" is a care answer, not a second goal.
+      if (key === 'goal' && !/目标|最在意|最想|这次|先解决/.test(text)
+        && FACT_KEYS.some(other => other !== 'goal' && memoryAnchorPattern[other].test(text) && memoryAnsweredPattern[other].test(text))) return false;
+      if (key === 'dependents' && /由家人|家人.{0,4}(?:照顾我|照護我|照护我|协助)/.test(text)) return false;
+      return (memoryAnchorPattern[key].test(text) || keys.includes(key))
+        && (memoryAnsweredPattern[key].test(text) || UNKNOWN_EVIDENCE_PATTERN.test(text) || DECLINED_EVIDENCE_PATTERN.test(text));
+    });
+    // Complementary string details in one answer remain the original statement,
+    // rather than treating two extracted clauses as contradicting each other.
+    const rawClauses = selected.map(({text}) => originalClause(text)).filter((text):text is string => text !== null);
+    const values = !AMOUNT_KEYS.has(key) && rawClauses.length > 1
+      ? [message.text.slice(Math.min(...rawClauses.map(text => message.text.indexOf(text))),
+        Math.max(...rawClauses.map(text => message.text.indexOf(text) + text.length)))] : rawClauses;
+    for (const text of values) {
+      const fact = parseGroundedAnswer(key, text, message.id);
+      if (fact) candidates.push(fact);
+    }
+  }
+  if (currentKey && !candidates.some(fact => fact.key === currentKey) && !/[？?]/.test(message.text)) {
+    const namedKeys = new Set(clauses.flatMap(clause => clause.keys));
+    // The asked question may bind a bare response, but not a different named field.
+    if (!namedKeys.size || namedKeys.has(currentKey as InterviewFactKey) || currentKey === 'goal') {
+      const fact = parseGroundedAnswer(currentKey, message.text, message.id);
+      if (fact) candidates.push(fact);
+    }
+  }
+  const merged = new Map(existing.map(fact => [fact.key, fact]));
+  const changes = new Map<string, ProfileField>();
+  for (const fact of candidates) {
+    const prior = merged.get(fact.key);
+    if (prior?.factStatus === 'confirmed') continue;
+    if (prior && ['reported_unverified', 'conflicting'].includes(prior.factStatus) && ['unknown', 'declined'].includes(fact.factStatus)) continue;
+    let next = fact;
+    if (prior && ['reported_unverified', 'conflicting'].includes(prior.factStatus)) {
+      if (prior.factStatus === fact.factStatus && prior.value === fact.value && prior.currency === fact.currency && prior.period === fact.period) continue;
+      const explicitClarification = correctionKeys.has(fact.key as InterviewFactKey) && !prior.sourceMessageIds.includes(message.id);
+      if (!explicitClarification) next = {...fact, value:null, currency:null, period:null, factStatus:'conflicting', sourceMessageIds:[...new Set([...prior.sourceMessageIds,...fact.sourceMessageIds])]};
+    }
+    merged.set(fact.key,next);changes.set(fact.key,next);
+  }
+  return [...changes.values()];
 }
 
 function sameRefs(left: string[], right: string[]): boolean {
@@ -798,8 +909,7 @@ function validateReturnedFact(row: unknown, input: InterviewInput, finalUserById
     if (existing && !existing.sourceMessageIds.every((id) => refs.includes(id))) throw new Error('A conflict must retain the existing fact sources.');
   } else if (status === 'unknown' || status === 'declined') {
     if (fact.value !== null || fact.currency !== null || fact.period !== null) throw new Error('Unknown or declined facts must remain null without units.');
-    const pattern = status === 'unknown' ? UNKNOWN_EVIDENCE_PATTERN : DECLINED_EVIDENCE_PATTERN;
-    if (!sourceSupportsKeyedStatus(key, pattern, sources)) throw new Error('Unknown or declined status is not supported by the cited text for the matching fact clause.');
+    if (!sourceSupportsKeyedStatus(key, status, sources)) throw new Error('Unknown or declined status is not supported by the cited text for the matching fact clause.');
     if (existing) throw new Error('Interview output cannot repeat an already answered fact.');
   } else {
     if (existing?.factStatus === 'confirmed' || existing?.factStatus === 'reported_unverified') throw new Error('Interview output cannot overwrite an existing fact.');
@@ -820,12 +930,15 @@ function validateReturnedFact(row: unknown, input: InterviewInput, finalUserById
 }
 
 export function validateInterviewTurn(raw: unknown, input: InterviewInput): InterviewTurn {
-  const { extractableUserById } = validateInputScope(input);
+  const { finalUserMessages } = validateInputScope(input);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Interview turn must be an object.');
   const value = raw as Record<string, unknown>;
   if (Object.keys(value).some((key) => key !== 'reply' && key !== 'facts' && key !== 'knowledgeRefs')) throw new Error('Interview turn contains unsupported properties.');
   assertSafeReply(value.reply);
   if (!Array.isArray(value.facts)) throw new Error('Interview turn facts must be an array.');
+  const extractableUserById = new Map(finalUserMessages
+    .filter(message => messageSource(message) !== 'advisor' && !pureInterviewControlKind(message.text))
+    .map(message => [message.id, message]));
   const seen = new Set<string>();
   const facts = value.facts.map((fact) => validateReturnedFact(fact, input, extractableUserById, seen)).filter((fact): fact is ProfileField => fact !== null);
   return {

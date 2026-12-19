@@ -1,5 +1,9 @@
 # 报告与 PDF 验证说明
 
+## 2026-12-18 · 可复现的长期护理案例
+
+从[客户对话](examples/ltc-20261218/conversation.png)对照[画像](examples/ltc-20261218/report.png)与[三页 PDF](examples/ltc-20261218/ltc-synthetic.pdf)。核实预算的原始币种与周期、未知安排及两条来源。第二页的顾问核对清单允许保留未知项，不得据此反推客户已有保障。复现命令及人工检查见[工程验证](verification.md)。
+
 ## 范围
 
 `lib/report.ts` 是确定性的 Demo 规则层。它只把已采集事实整理为四类人工讨论顺序，不选择具体产品、不报价、不核保，也不执行申请、转保、退保、rollover 或资金转移。规则版本固定标记为 `demo_unapproved/1.0`。

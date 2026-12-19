@@ -15,7 +15,8 @@
     "share:demo": "tsx scripts/share-demo.ts",
     "share:live": "tsx scripts/share-live.ts",
     "backup": "tsx scripts/backup.ts",
-    "restore": "tsx scripts/restore.ts"
+    "restore": "tsx scripts/restore.ts",
+    "drive:authorize": "tsx scripts/google-drive-setup.ts"
   },
   "dependencies": { "next": "16.4.3", "@next/env": "16.4.3", "react": "19.3.1", "react-dom": "19.3.1", "pdfkit": "0.20.2", "ws": "8.22.0", "tsx": "4.23.15" },
   "devDependencies": { "typescript": "5.9.3", "@types/node": "24.10.1", "@types/react": "19.3.0", "@types/react-dom": "19.2.3", "@types/ws": "8.18.2", "@types/pdfkit": "0.17.7", "eslint": "9.39.1", "eslint-config-next": "16.4.3", "@playwright/test": "1.64.1" }

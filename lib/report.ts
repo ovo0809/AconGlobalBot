@@ -19,6 +19,34 @@ const categoryLabel: Record<Category, string> = { life: '人寿', annuity: '年�
 const factMap = (facts: ProfileField[]) => new Map(facts.map((fact) => [fact.key, fact]));
 const usable = (fact: ProfileField | undefined): fact is ProfileField => Boolean(fact && (fact.factStatus === 'confirmed' || fact.factStatus === 'reported_unverified') && fact.value !== null && fact.value !== '');
 
+const coverageNames = {
+  existing_life: '(?:人寿|人壽|寿险|壽險)(?:保险|保險|保障)?',
+  existing_ltc: '(?:长期护理|长期照护|長期護理|長期照護|照护|护理)(?:保险|保險|保障|安排)?',
+  existing_di: '(?:伤残(?:收入)?|傷殘(?:收入)?|失能(?:收入)?|收入中断|收入保障)(?:保险|保險|保障)?',
+} as const;
+
+/** A usable sourced statement may describe absence, not an existing policy. */
+function coverageState(fact: ProfileField | undefined, key: keyof typeof coverageNames): 'present' | 'absent' | 'unclear' {
+  if (!usable(fact)) return 'unclear';
+  const name = coverageNames[key], own = new RegExp(name), any = new RegExp(Object.values(coverageNames).join('|'));
+  const clauses = String(fact.value).normalize('NFKC').split(/[，,。；;！？!?\n]|但是|不过|但/).map(text => text.replace(/\s/g,'')).filter(text => own.test(text) || !any.test(text));
+  if (!clauses.length) return 'unclear';
+  const absentBefore = new RegExp(`(?:没有|沒有|没|沒|尚未|暂未|暫未|未|还没|還沒)(?:购买|購買|买过|買過|买|買|投保|配置|持有)?(?:任何|其他|一份)?${name}`);
+  const absentAfter = new RegExp(`${name}(?:我)?(?:没有|沒有|尚未购买|未购买|未投保|未配置|还没买|还没有买|没有买|還沒買)$`);
+  const bareAbsence = /^(?:我|我们|目前|现在|暂时)*(?:没有|沒有|无|無|未配置|未投保|尚未投保|未购买|还没买|没买|没有购买|没有投保)(?:任何)?(?:保险|保險|保障|安排)?$/;
+  const genericAfter = /^(?:保险|保險|保障|安排)(?:我)?(?:还没有买|还没买|没有买|尚未购买|未投保|没有)$/;
+  const positive = new RegExp(`(?<!没|沒|未|不)有(?:一份|一张|一份现有)?${name}|${name}(?:我)?有|已有|持有|购买了|已投保|雇主团体保障`);
+  let absent = false, present = false;
+  for (const text of clauses) {
+    // Double negation and existence uncertainty require human clarification.
+    if (/不是没有|不是沒有|并非没有|並非沒有|(?:不知道|不清楚|不确定|尚未确认)(?:是否|有没有|有无)|^(?:不知道|不清楚|不确定)$/.test(text)) return 'unclear';
+    if (absentBefore.test(text) || absentAfter.test(text) || bareAbsence.test(text) || genericAfter.test(text)) absent = true;
+    else if (positive.test(text)) present = true;
+  }
+  if (absent && present) return 'unclear';
+  return absent ? 'absent' : 'present';
+}
+
 function evidence(facts: ProfileField[]): string[] {
   const messageRefs = facts.flatMap((fact) => fact.sourceMessageIds);
   if (messageRefs.length) return [...new Set(messageRefs)];
@@ -47,6 +75,7 @@ export function analyzeDemo(facts: ProfileField[]): AnalysisItem[] {
   const dependents = map.get('dependents');
   const debt = map.get('debt');
   const existingLife = map.get('existing_life');
+  const lifeCoverage = coverageState(existingLife, 'existing_life');
   const lifePolicyQuestions=existingLife?.factStatus==='declined'?[]:existingLife?.factStatus==='unknown'
     ?['是否方便在下次会面时提供现有保单，供顾问核对？']
     :['目前已有何种人寿保障？希望覆盖哪些责任与时间范围？'];
@@ -54,7 +83,9 @@ export function analyzeDemo(facts: ProfileField[]): AnalysisItem[] {
   const lifeSupport = [dependents, debt, existingLife].filter(usable);
   const life = lifeConflicts.length
     ? analysis('life', 'insufficient_information', lifeConflicts, '家庭责任或现有保障信息存在冲突，暂不能形成讨论优先级。', [], ['必须先澄清冲突，不得以任一说法覆盖另一说法。'], ['请核对家庭责任、债务和现有保障。'])
-    : usable(existingLife)
+    : lifeCoverage === 'absent'
+      ? analysis('life', usable(dependents) || usable(debt) ? 'priority_discussion' : 'insufficient_information', lifeSupport, '客户表示没有人寿保障；需结合家庭责任与债务核对需求，不视为已有保单。', ['dependents','debt'], ['否定陈述按客户原话保留，不能据此自动推荐产品。'], ['家庭中有哪些需要您承担的经济责任？'])
+    : lifeCoverage === 'present'
       ? analysis('life', 'review_existing', lifeSupport, '已陈述存在人寿保障，应先由顾问核对范围、期限与家庭责任。', [], ['现有保障未经核验，不表示充足或不足。'], ['现有保障的类型、期限、金额及受益安排是什么？'])
       : usable(dependents) || usable(debt)
         ? analysis('life', 'priority_discussion', lifeSupport, '存在家庭责任或债务线索，适合优先核实身故后的责任与现有保障。', ['existing_life'], ['仅为讨论顺序，不构成产品建议或承保结论。'], lifePolicyQuestions)
@@ -78,6 +109,7 @@ export function analyzeDemo(facts: ProfileField[]): AnalysisItem[] {
 
   const care = map.get('care');
   const existingLtc = map.get('existing_ltc');
+  const ltcCoverage = coverageState(existingLtc, 'existing_ltc');
   const careSupportQuestions=existingLtc?.factStatus==='declined'?[]:existingLtc?.factStatus==='unknown'
     ?['是否愿意让顾问结合现有保单，帮您核对照护责任？']
     :['围绕已说明的照护偏好，目前还有哪些可用支持或保障？'];
@@ -85,7 +117,9 @@ export function analyzeDemo(facts: ProfileField[]): AnalysisItem[] {
   const ltcSupport = [care, existingLtc].filter(usable);
   const ltc = ltcConflicts.length
     ? analysis('ltc', 'insufficient_information', ltcConflicts, '照护目标或现有安排存在冲突。', [], ['必须澄清冲突，不把“生前福利”自动等同于长期护理。'], ['请核对现有照护安排与偏好。'])
-    : usable(existingLtc)
+    : ltcCoverage === 'absent'
+      ? analysis('ltc', usable(care) ? 'priority_discussion' : 'insufficient_information', ltcSupport, '客户对现有照护保障或安排作出否定陈述，未配置的具体范围以原话为准；不认定已有照护保障。', ['care'], ['没有保险不等于没有家人或社会支持，也不据此自动推荐产品。'], usable(care)?['除保险外，有哪些可协助照护的家人或社会支持？']:['未来需要照护时，您希望如何安排？'])
+    : ltcCoverage === 'present'
       ? analysis('ltc', 'review_existing', ltcSupport, '已陈述存在照护安排，应先复核范围、限制与目标。', [], ['不根据名称推断具体给付或适用性。'], ['现有安排包括哪些照护情形、等待期与限制？'])
       : usable(care)
         ? analysis('ltc', 'priority_discussion', ltcSupport, '存在照护担忧或偏好，可继续厘清目标与资源。', ['existing_ltc'], ['仅澄清担忧，不承诺具体给付或条款。'], careSupportQuestions)
@@ -97,10 +131,12 @@ export function analyzeDemo(facts: ProfileField[]): AnalysisItem[] {
   const reserve = map.get('reserve');
   const diConflicts = conflicting(facts, ['employment', 'income', 'existing_di', 'reserve']);
   const diSupport = [employment, income, existingDi, reserve].filter(usable);
-  const existingDiPresent = usable(existingDi) && !/(没有|无|未配置|不确定)/i.test(String(existingDi.value));
+  const diCoverage = coverageState(existingDi, 'existing_di');
   const disability = diConflicts.length
     ? analysis('disability_income', 'insufficient_information', diConflicts, '收入、职业或现有保障资料存在冲突。', [], ['必须先确认金额币种及月／年周期。'], ['请确认职业、收入周期与现有伤残收入保障。'])
-    : existingDiPresent
+    : diCoverage === 'absent'
+      ? analysis('disability_income', usable(employment) && usable(income) ? 'priority_discussion' : usable(employment) || usable(income) ? 'secondary_discussion' : 'insufficient_information', diSupport, '客户表示未配置伤残收入保障；需结合职业、劳动收入与储备核对影响，不认定已有保单。', ['employment','income','reserve'], ['未配置保障不等于必然需要某一产品。'], ['如果暂时不能工作，日常开支可以依靠哪些收入或储备？'])
+    : diCoverage === 'present'
       ? analysis('disability_income', 'review_existing', diSupport, '已陈述存在伤残收入保障，应先复核给付定义、期限与收入依赖。', [], ['现有保障未经核验，不表示充足或适合。'], ['现有保障的给付定义、金额、等待期与期限是什么？'])
       : usable(employment) || usable(income)
         ? analysis('disability_income', usable(employment) && usable(income) ? 'priority_discussion' : 'secondary_discussion', diSupport, '存在劳动收入依赖线索，可继续核实现有保障和收入中断承受能力。', ['existing_di', !usable(reserve) ? 'reserve' : ''].filter(Boolean), ['不根据职业、年龄或性别直接决定适合性。'], ['若收入中断，现有保障与储备可覆盖多久？'])

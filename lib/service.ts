@@ -5,7 +5,7 @@ import { analyzeWithProvider, interviewWithProvider, ProviderExtractionValidatio
 import { providerDisplayCapabilities, requireAnalysisConfig } from './provider-config';
 import { isSharedDemo } from './shared-demo-policy';
 import { publicRequestConfig, readSharedLiveConfig, SharedAccessError, sharedLiveScope, type VoiceAccessScope } from './shared-live-access';
-import { buildInterviewContext, nextInterviewTurn, parseGroundedAnswer, interviewControlReply, INTERVIEW_QUESTIONS, type InterviewInput } from './interview';
+import { buildInterviewContext, nextInterviewTurn, collectMockFacts, interviewControlReply, INTERVIEW_QUESTIONS, type InterviewInput } from './interview';
 import { closeVoiceSession, forgetVoiceSession, VOICE_DRAIN_TIMEOUT_MS, type VoiceDiagnosticEvent } from './voice-server';
 import { DryRunMailProvider } from './mail';
 import { getUsageSummary, purgeCaseUsage, recoverUsageReservations, UsageBudgetError, UsageDataError } from './ai-usage';
@@ -17,6 +17,9 @@ import { loadCaseKnowledge } from './material-knowledge';
 import { handleMaterialRequest, MaterialError, materialBlocksCaseDeletion, processMaterialJobs, purgeCaseMaterials, recoverMaterialJobs } from './materials';
 import { handleMaterialImportRequest, MaterialImportError, materialImportBlocksCaseDeletion, processMaterialImports, purgeCaseMaterialImports, recoverMaterialImports } from './material-imports';
 import { publicKnowledgeContext } from './knowledge-public';
+import { driveAccessToken, driveConnectionStatus, DriveAuthError } from './google-drive-auth';
+import { GoogleDriveClient } from './google-drive-client';
+import { listDriveDocuments, getDriveDocument, importDriveDocument, editDriveDocument, DriveLibraryError } from './google-drive-library';
 import type { Bootstrap, Case, Category, Client, FactStatus, Message, NotificationJob, ProfileField, ReportContent, ReportRecord, ReportJob, Review, Settings, User } from './domain';
 
 type Input=Record<string,unknown>;
@@ -87,8 +90,7 @@ const messagesFor=(caseId:string)=>docs<Message>('SELECT doc FROM messages WHERE
 const factsFor=(caseId:string)=>docs<ProfileField>('SELECT doc FROM profile_fields WHERE case_id=? ORDER BY field_key',caseId);
 function settingsFor(user:User):Settings {const row=db().prepare('SELECT settings FROM organizations WHERE id=?').get(user.orgId)!;return {...unpack<Settings>(row.settings),mailMode:process.env.MAIL_MODE||'dry_run'};}
 function recipientsFor(record:Case){const owner=docs<User>('SELECT doc FROM users WHERE id=?',record.ownerAgentId)[0];const settings=settingsFor(owner);return [{email:settings.companyEmail,name:'公司邮箱（Charles 管理）',verified:settings.companyVerified},{email:owner.email,name:owner.name,verified:owner.emailVerified}];}
-function recipientFingerprint(record:Case){return digest(pack(recipientsFor(record)));}
-function reportRecord(content:ReportContent,record:Case):ReportRecord {return {...content,stale:content.version!==record.reportVersion||record.status==='needs_report',recipientFingerprint:recipientFingerprint(record),recipients:recipientsFor(record),pdfUrl:`/api/report?caseId=${encodeURIComponent(record.id)}&version=${content.version}&format=pdf`,pdfReady:true};}
+function reportRecord(content:ReportContent,record:Case,recipients=recipientsFor(record)):ReportRecord {return {...content,stale:content.version!==record.reportVersion||record.status==='needs_report',recipientFingerprint:digest(pack(recipients)),recipients,pdfUrl:`/api/report?caseId=${encodeURIComponent(record.id)}&version=${content.version}&format=pdf`,pdfReady:true};}
 function addMessage(sessionId:string,caseId:string,role:'user'|'assistant',text:string,eventId=id(),turnId=eventId,interrupted=false,final=true,source:Message['source']='customer',actorId?:string,reference?:Pick<Message,'knowledge'|'knowledgeRefs'|'responseStatus'>):Message {
   const message:Message={id:id(),caseId,sessionId,role,text,final,eventId,turnId,interrupted,createdAt:now(),playbackStatus:interrupted?'interrupted':'unknown',correctionOf:null,source,actorId,...(role==='assistant'?reference:{})};
   db().prepare('INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?)').run(message.id,caseId,sessionId,eventId,turnId,role,pack(message));
@@ -101,19 +103,23 @@ function knowledgeQuery(entry:Category|null,facts:ProfileField[],messages:Messag
   return [entry?topic[entry]:'',...facts.filter(f=>f.value!==null).map(f=>`${f.key} ${String(f.value).slice(0,500)}`),...messages.filter(m=>m.role==='user'&&m.final).slice(-4).map(m=>m.text.slice(0,1000))].join('\n');
 }
 function askNext(session:Interview,eventId?:string){const next=nextInterviewTurn(interviewInput(session));db().prepare('UPDATE interviews SET current_question=? WHERE id=?').run(next.targetKey,session.id);addMessage(session.id,session.case_id,'assistant',next.reply,eventId);}
-function validateFact(fact:ProfileField,messages:Message[]){
+function validateFact(fact:ProfileField,finalUserIds:Set<string>){
   requireThat(Object.hasOwn(questions,fact.key),400,'未知事实字段。');requireThat(factStatuses.includes(fact.factStatus),400,'事实状态无效。');
   requireThat(fact.value===null||typeof fact.value==='string'||typeof fact.value==='number',400,'事实值格式错误。');
   if(['unknown','declined'].includes(fact.factStatus)) requireThat(fact.value===null,400,'未知或拒答必须保存为空，不能保存为零。');
   if(amountKeys.has(fact.key)&&fact.value!==null){requireThat(typeof fact.value==='number'&&Number.isFinite(fact.value)&&fact.value>=0,400,'金额必须是非负数字。');requireThat(['USD','CNY','CAD','EUR','HKD'].includes(fact.currency??'')&&['month','year','once'].includes(fact.period??''),400,'金额需要币种与月／年／一次性周期。');}
-  requireThat(Array.isArray(fact.sourceMessageIds)&&fact.sourceMessageIds.every(ref=>messages.some(message=>message.id===ref&&message.final&&message.role==='user')),400,'事实来源必须属于当前案例的最终客户消息。');
+  requireThat(Array.isArray(fact.sourceMessageIds)&&fact.sourceMessageIds.every(ref=>finalUserIds.has(ref)),400,'事实来源必须属于当前案例的最终客户消息。');
   requireThat(fact.value===null||fact.sourceMessageIds.length>0,400,'有值的事实必须具有来源。');
 }
-function saveFact(caseId:string,fact:ProfileField){validateFact(fact,messagesFor(caseId));db().prepare('INSERT INTO profile_fields VALUES(?,?,?) ON CONFLICT(case_id,field_key) DO UPDATE SET doc=excluded.doc').run(caseId,fact.key,pack(fact));}
-function parseAnswer(key:string,text:string,messageId:string):ProfileField|null {
-  return parseGroundedAnswer(key,text,messageId);
+function saveFacts(caseId:string,facts:ProfileField[]){
+  if(!facts.length)return;
+  const finalUserIds=new Set(messagesFor(caseId).filter(m=>m.final&&m.role==='user').map(m=>m.id));
+  const save=db().prepare('INSERT INTO profile_fields VALUES(?,?,?) ON CONFLICT(case_id,field_key) DO UPDATE SET doc=excluded.doc');
+  for(const fact of facts){
+    validateFact(fact,finalUserIds);
+    save.run(caseId,fact.key,pack(fact));
+  }
 }
-
 async function respondToText(session:Interview,text:string,eventId:string){
   const replyId=`${eventId}:reply`;
   if(db().prepare("SELECT id FROM messages WHERE session_id=? AND event_id=? AND role='assistant'").get(session.id,replyId))return;
@@ -123,18 +129,19 @@ async function respondToText(session:Interview,text:string,eventId:string){
   try{
     const message=addMessage(session.id,session.case_id,'user',text,eventId);
     const input=interviewInput(session);
-    requireThat(voiceHooks.isActive(session.id)&&db().prepare('SELECT epoch FROM interviews WHERE id=?').get(session.id)?.epoch===session.epoch,409,'访谈已暂停或结束，回答已保存，未继续生成问题。');
+    const checkActive=()=>requireThat(voiceHooks.isActive(session.id)&&db().prepare('SELECT epoch FROM interviews WHERE id=?').get(session.id)?.epoch===session.epoch,409,'访谈已暂停或结束，回答已保存，未继续生成问题。');
+    checkActive();
     const controlReply=interviewControlReply(input);
     if(controlReply){transaction(()=>addMessage(session.id,session.case_id,'assistant',controlReply,replyId));return;}
     const knowledge=await loadCaseKnowledge(session.case_id,knowledgeQuery(input.entry,input.facts,input.messages));
-    requireThat(voiceHooks.isActive(session.id)&&db().prepare('SELECT epoch FROM interviews WHERE id=?').get(session.id)?.epoch===session.epoch,409,'访谈已暂停或结束，回答已保存，未继续生成问题。');
+    checkActive();
     let turn;
     try{turn=await interviewWithProvider({...input,knowledge});}
     catch(error){if(error instanceof UsageBudgetError)throw new AppError(429,`${error.message} 您的回答已保存，可结束访谈交还顾问。`);throw new AppError(503,'您的回答已保存。云端访谈暂时未完成，请稍后重试或交还顾问；不会使用模拟回复冒充 AI。');}
-    requireThat(voiceHooks.isActive(session.id)&&db().prepare('SELECT epoch FROM interviews WHERE id=?').get(session.id)?.epoch===session.epoch,409,'访谈已暂停或结束，回答已保存，未继续生成问题。');
+    checkActive();
     transaction(()=>{
-      if(turn){for(const fact of turn.facts)saveFact(session.case_id,fact);addMessage(session.id,session.case_id,'assistant',turn.reply,replyId,replyId,false,true,'customer',undefined,{knowledge,knowledgeRefs:turn.knowledgeRefs??[]});}
-      else if(session.current_question){const fact=parseAnswer(session.current_question,text,message.id);if(fact)saveFact(session.case_id,fact);askNext(session,replyId);}
+      saveFacts(session.case_id,turn?.facts??collectMockFacts(message,session.current_question,input.facts));
+      if(turn)addMessage(session.id,session.case_id,'assistant',turn.reply,replyId,replyId,false,true,'customer',undefined,{knowledge,knowledgeRefs:turn.knowledgeRefs??[]});
       else askNext(session,replyId);
     });
   }finally{interviewLocks.delete(session.id);}
@@ -155,7 +162,7 @@ async function finalizeInterviewFacts(caseId:string){
     const before=digest(pack({facts:base.facts,messages:base.messages}));
     const output=finalized.length?await interviewWithProvider(input,true):null;
     requireThat(before===digest(pack({facts:factsFor(caseId),messages:messagesFor(caseId)})),409,'提取期间资料已变化，请重试。');
-    transaction(()=>{for(const fact of output?.facts??[])saveFact(caseId,fact);db().prepare('INSERT INTO interview_extractions VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET transcript_hash=excluded.transcript_hash,updated_at=excluded.updated_at').run(session.id,hash,now());});
+    transaction(()=>{saveFacts(caseId,output?.facts??[]);db().prepare('INSERT INTO interview_extractions VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET transcript_hash=excluded.transcript_hash,updated_at=excluded.updated_at').run(session.id,hash,now());});
   }
 }
 
@@ -211,26 +218,40 @@ export function bootstrap(request:Request):Response {
       });
     }else{
       data.mode='advisor';data.user=user;
-      // Only internal roles receive totals; case-level entries follow caseFor authorization.
-      if(!data.publicAccess)data.usage=getUsageSummary(user.orgId);
       if(user.role==='admin'){data.settings=settingsFor(user);data.users=docs<User>('SELECT doc FROM users WHERE org_id=?',user.orgId);data.reconciliation=getReconciliationOverview(user.orgId);}
       else {
-        const scopedCases=user.role==='advisor'?docs<Case>('SELECT doc FROM cases WHERE owner_id=? ORDER BY rowid DESC',user.id):docs<Case>('SELECT doc FROM cases WHERE reviewer_id=? ORDER BY rowid DESC',user.id);
-        data.cases=scopedCases.filter(record=>!record.deletedAt);
-        if(user.role==='advisor')data.deletedCases=scopedCases.filter(record=>record.deletedAt);
-        const allClientIds=new Set(scopedCases.map(record=>record.clientId)),activeClientIds=new Set(data.cases.map(record=>record.clientId));
-        const scopedClients=docs<Client>('SELECT doc FROM clients').filter(client=>allClientIds.has(client.id));data.clients=scopedClients.filter(client=>activeClientIds.has(client.id));
-        data.cases=data.cases.map(record=>({...record,clientName:caseDisplayName(record,scopedClients.find(client=>client.id===record.clientId)?.name)}));
-        if(data.deletedCases)data.deletedCases=data.deletedCases.map(record=>({...record,clientName:caseDisplayName(record,scopedClients.find(client=>client.id===record.clientId)?.name)}));
+        const scope=user.role==='advisor'?'owner_id=?':'reviewer_id=?';
+        const scopedCases=docs<Case>(`SELECT doc FROM cases WHERE ${scope} ORDER BY rowid DESC`,user.id);
+        const clients=docs<Client>(`SELECT doc FROM clients WHERE id IN (SELECT client_id FROM cases WHERE ${scope}) ORDER BY rowid`,user.id);
+        const names=new Map(clients.map(client=>[client.id,client.name]));
+        const withName=(record:Case)=>({...record,clientName:caseDisplayName(record,names.get(record.clientId))});
+        data.cases=scopedCases.filter(record=>!record.deletedAt).map(withName);
+        if(user.role==='advisor')data.deletedCases=scopedCases.filter(record=>record.deletedAt).map(withName);
+        const activeIds=new Set(data.cases.map(record=>record.clientId));
+        data.clients=clients.filter(client=>activeIds.has(client.id));
         const requested=new URL(request.url).searchParams.get('caseId');const selected=requested||(auth.last_ended_case&&data.cases.some(record=>record.id===auth.last_ended_case)?auth.last_ended_case:data.cases[0]?.id);
-        if(selected){data.activeCase=caseFor(user,selected);if(!data.publicAccess)data.usage=getUsageSummary(user.orgId,selected,true);data.activeCase.clientName=caseDisplayName(data.activeCase,data.clients.find(client=>client.id===data.activeCase?.clientId)?.name);data.messages=messagesFor(selected);data.facts=factsFor(selected);data.reports=docs<ReportContent>('SELECT doc FROM reports WHERE case_id=? ORDER BY version DESC',selected).map(content=>reportRecord(content,data.activeCase!));data.reportJob=reportJobFor(selected);data.notifications=docs<NotificationJob>('SELECT doc FROM notification_jobs WHERE case_id=? ORDER BY rowid',selected);data.reviews=docs<Review>('SELECT doc FROM reviews WHERE case_id=? ORDER BY rowid',selected);}
+        if(selected){
+          const record=caseFor(user,selected);
+          data.activeCase=withName(record);
+          data.messages=messagesFor(selected);
+          data.facts=factsFor(selected);
+          const reports=docs<ReportContent>('SELECT doc FROM reports WHERE case_id=? ORDER BY version DESC',selected);
+          if(reports.length){
+            const recipients=recipientsFor(record);
+            data.reports=reports.map(content=>reportRecord(content,record,recipients));
+          }
+          data.reportJob=reportJobFor(selected);
+          data.notifications=docs<NotificationJob>('SELECT doc FROM notification_jobs WHERE case_id=? ORDER BY rowid',selected);
+          data.reviews=docs<Review>('SELECT doc FROM reviews WHERE case_id=? ORDER BY rowid',selected);
+        }
       }
+      if(!data.publicAccess)data.usage=getUsageSummary(user.orgId,data.activeCase?.id,Boolean(data.activeCase));
     }
   }
   return json(data,200,setCookie);
 }
 export function json(value:unknown,status=200,setCookie?:string):Response {const headers:Record<string,string>={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store, private','Vary':'Cookie'};if(setCookie)headers['Set-Cookie']=setCookie;return new Response(JSON.stringify(value),{status,headers});}
-export function errorResponse(error:unknown){if(error instanceof MaterialError||error instanceof MaterialImportError)return json({error:error.message},error.status);if(error instanceof SharedAccessError)return json({error:error.message},403);if(error instanceof ProviderExtractionValidationError)return json({error:EXTRACTION_VALIDATION_MESSAGE,code:error.code},422);return json({error:error instanceof AppError||error instanceof RecordingError||error instanceof UsageBudgetError?error.message:'操作未完成。资料已保存，请重试；如反复出现，请查看不含客户资料的服务日志。',...((error instanceof AppError||error instanceof RecordingError)&&error.code?{code:error.code}:{})},error instanceof AppError||error instanceof RecordingError?error.status:error instanceof UsageBudgetError?429:500);}
+export function errorResponse(error:unknown){if(error instanceof DriveAuthError)return json({error:error.message},503);if(error instanceof DriveLibraryError||error instanceof MaterialError||error instanceof MaterialImportError)return json({error:error.message},error.status);if(error instanceof SharedAccessError)return json({error:error.message},403);if(error instanceof ProviderExtractionValidationError)return json({error:EXTRACTION_VALIDATION_MESSAGE,code:error.code},422);return json({error:error instanceof AppError||error instanceof RecordingError||error instanceof UsageBudgetError?error.message:'操作未完成。资料已保存，请重试；如反复出现，请查看不含客户资料的服务日志。',...((error instanceof AppError||error instanceof RecordingError)&&error.code?{code:error.code}:{})},error instanceof AppError||error instanceof RecordingError?error.status:error instanceof UsageBudgetError?429:500);}
 
 function verifyMutationRequest(request:Request,auth:Auth){
   requireThat(request.headers.get('x-csrf-token')===auth.csrf,403,'会话校验失败，请刷新页面。');
@@ -254,6 +275,41 @@ export async function materialImportRequest(request:Request):Promise<Response>{
   requireThat(user.role==='reviewer'&&user.accessScope!=='public_tester',403,'仅复核账号可上传和管理资料。');
   if(request.method!=='GET')verifyMutationRequest(request,auth);
   return handleMaterialImportRequest(request,user,caseId=>{caseFor(user,caseId);});
+}
+
+/** Drive contents and catalog remain private to the local, assigned reviewer. */
+export async function googleDriveRequest(request:Request):Promise<Response>{
+  requireThat(!publicRequestConfig(request)&&!isSharedDemo(),403,'Google Drive 资料仅在本机复核工作区开放。');
+  const auth=readAuth(request);requireThat(auth,401,'请先登录。');const user=requireAdvisorMode(auth);
+  requireThat(user.role==='reviewer'&&user.accessScope!=='public_tester',403,'仅复核账号可管理 Google Drive 资料。');
+  const url=new URL(request.url);
+  if(request.method==='GET'){
+    if(url.searchParams.has('search')){
+      const caseId=url.searchParams.get('caseId')||'';caseFor(user,caseId);
+      const query=url.searchParams.get('search')?.trim()||'';requireThat(query.length>0&&query.length<=500,400,'请输入不超过 500 字的检索问题。');
+      return json(await loadCaseKnowledge(caseId,query));
+    }
+    if(url.searchParams.get('catalog')==='1'){
+      try{return json(await new GoogleDriveClient().listPage(await driveAccessToken(user.orgId),url.searchParams.get('pageToken')||undefined));}
+      catch(error){if(error instanceof DriveAuthError)throw error;throw new AppError(503,'无法读取 Drive 目录，请检查只读授权、访问权限或稍后重试。');}
+    }
+    if(url.searchParams.has('id'))return json(getDriveDocument(user,url.searchParams.get('id')||'',url.searchParams.get('revision')||undefined));
+    return json({connection:await driveConnectionStatus(user.orgId),items:listDriveDocuments(user)});
+  }
+  requireThat(request.method==='POST',405,'请求方法不支持。');verifyMutationRequest(request,auth);
+  const reader=request.body?.getReader();requireThat(reader,400,'请求内容为空。');const chunks:Uint8Array[]=[];let bytes=0;
+  try{while(true){const item=await reader.read();if(item.done)break;bytes+=item.value.byteLength;if(bytes>100_000){await reader.cancel();throw new AppError(413,'资料请求过长，请缩短文本。');}chunks.push(item.value);}}finally{reader.releaseLock();}
+  let input:Input;try{input=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw new AppError(400,'请求格式错误。');}
+  requireThat(input&&typeof input==='object'&&!Array.isArray(input),400,'请求格式错误。');
+  const name=str(input,'action',20);
+  if(name==='import'){
+    requireThat(input.confirmed===true,400,'请先确认有权导入所选资料。');
+    const caseId=str(input,'caseId',100);caseFor(user,caseId);
+    return json(await importDriveDocument(user,caseId,str(input,'fileId',200),str(input,'sourceNote',1000)),201);
+  }
+  requireThat(['save','approve','withdraw','delete'].includes(name),400,'资料操作无效。');
+  requireThat(Number.isSafeInteger(input.version)&&Number(input.version)>0,400,'资料版本无效。');
+  return json(editDriveDocument(user,{action:name as 'save'|'approve'|'withdraw'|'delete',id:str(input,'id',100),version:Number(input.version),...(typeof input.reviewedText==='string'?{reviewedText:input.reviewedText}:{}),note:str(input,'note',1000),confirmed:input.confirmed===true,allowAcrossCases:input.allowAcrossCases===true}));
 }
 
 /** Owner-only recording endpoint. Raw audio and unreviewed transcripts never enter bootstrap. */
@@ -317,7 +373,7 @@ async function generateReport(caseId:string,reviewStatus='draft',reviewNote?:str
     const report=buildReport({client,owner,caseRecord:record,version,snapshotId,reviewStatus,createdAt:now(),facts,messages,analyses,incompleteTranscript:incomplete,provider,reviewNote,knowledge});const pdf=await renderPdf(report);
     requireThat(pdf.length>500&&pdf.subarray(0,4).toString()==='%PDF',500,'PDF 生成失败，未创建发送任务。');
     requireThat(before===digest(pack({messages:messagesFor(caseId),facts:factsFor(caseId)})),409,'生成期间事实发生变化，请重新生成。');
-    transaction(()=>{for(const fact of facts)saveFact(caseId,fact);db().prepare('INSERT INTO reports VALUES(?,?,?,?,?)').run(caseId,version,snapshotId,pack(report),pdf);record.reportVersion=version;record.status=reviewStatus==='reviewed'?'reviewed':reviewStatus==='returned'?'returned':'draft';saveCase(record);audit(commit?.actorId??owner.id,caseId,'report.generated',{version,snapshotId,provider});commit?.apply(report,record);});
+    transaction(()=>{saveFacts(caseId,facts);db().prepare('INSERT INTO reports VALUES(?,?,?,?,?)').run(caseId,version,snapshotId,pack(report),pdf);record.reportVersion=version;record.status=reviewStatus==='reviewed'?'reviewed':reviewStatus==='returned'?'returned':'draft';saveCase(record);audit(commit?.actorId??owner.id,caseId,'report.generated',{version,snapshotId,provider});commit?.apply(report,record);});
     return reportRecord(report,record);
   })();locks.set(caseId,task);try{return await task;}finally{locks.delete(caseId);}
 }
@@ -426,7 +482,7 @@ export async function action(request:Request):Promise<Response>{
     const currency=empty?null:str(input,'currency',3)||null,period=empty?null:str(input,'period',10)||null;
     requireThat(amountKeys.has(key)||currency===null&&period===null,400,'非金额事实不能设置币种或周期。');
     const old=factsFor(record.id).find(f=>f.key===key);requireThat(factStatus!=='conflicting'||old?.sourceMessageIds.length,400,'标记冲突需要已有事实来源，并在理由中记录冲突内容。');
-    transaction(()=>{const eventId=id();const message=addMessage(`advisor-correction-${record.id}`,record.id,'user',`顾问事实更正：${key}=${value??factStatus}；理由：${reason}`,eventId,eventId,false,true,'advisor',user.id);const fact:ProfileField={key,value:value as string|number|null,currency,period,factStatus,sourceMessageIds:factStatus==='conflicting'?[...new Set([...(old?.sourceMessageIds??[]),message.id])]:[message.id],confirmedBy:factStatus==='confirmed'?user.id:null,confirmedAt:factStatus==='confirmed'?now():null};saveFact(record.id,fact);record.status='needs_report';saveCase(record);audit(user.id,record.id,'fact.corrected',{key,reasonRecorded:true});});
+    transaction(()=>{const eventId=id();const message=addMessage(`advisor-correction-${record.id}`,record.id,'user',`顾问事实更正：${key}=${value??factStatus}；理由：${reason}`,eventId,eventId,false,true,'advisor',user.id);const fact:ProfileField={key,value:value as string|number|null,currency,period,factStatus,sourceMessageIds:factStatus==='conflicting'?[...new Set([...(old?.sourceMessageIds??[]),message.id])]:[message.id],confirmedBy:factStatus==='confirmed'?user.id:null,confirmedAt:factStatus==='confirmed'?now():null};saveFacts(record.id,[fact]);record.status='needs_report';saveCase(record);audit(user.id,record.id,'fact.corrected',{key,reasonRecorded:true});});
     const report=await generateReport(record.id);return json({ok:true,version:report.version});
   }
   if(name==='submitReview'){const record=caseFor(user,str(input,'caseId'),true);requireThat(record.reportVersion>0&&record.status!=='needs_report',409,'请先生成当前报告。');record.assignedReviewerId='charles';record.status='pending_review';saveCase(record);audit(user.id,record.id,'review.submitted');return json({ok:true});}
@@ -450,10 +506,12 @@ export async function action(request:Request):Promise<Response>{
   }
   if(name==='approveSend'){
     const record=caseFor(user,str(input,'caseId'),true);const version=Number(input.version);requireThat(version===record.reportVersion&&record.status!=='needs_report',409,'报告已变化，请重新预览并确认。');
-    const report=docs<ReportContent>('SELECT doc FROM reports WHERE case_id=? AND version=?',record.id,version)[0];requireThat(report&&input.snapshotId===report.snapshotId,409,'报告快照已变化。');requireThat(input.recipientFingerprint===recipientFingerprint(record),409,'收件人已变化，请重新预览并确认。');
-    const settings=settingsFor(user);if(settings.mailMode!=='dry_run'){requireThat(settings.unreviewedSendPolicy==='allow'||report.reviewStatus==='reviewed',409,'未复核草稿发送政策待定或要求复核，禁止真实投递。');requireThat(recipientsFor(record).every(recipient=>recipient.verified&&!/\.example$|\.invalid$/.test(recipient.email)),409,'真实收件人尚未核验。');throw new AppError(409,'真实邮件服务尚未接入并验收。Demo 仅支持 dry-run 预览。');}
+    const report=docs<ReportContent>('SELECT doc FROM reports WHERE case_id=? AND version=?',record.id,version)[0];requireThat(report&&input.snapshotId===report.snapshotId,409,'报告快照已变化。');
+    const recipients=recipientsFor(record),fingerprint=digest(pack(recipients));
+    requireThat(input.recipientFingerprint===fingerprint,409,'收件人已变化，请重新预览并确认。');
+    const settings=settingsFor(user);if(settings.mailMode!=='dry_run'){requireThat(settings.unreviewedSendPolicy==='allow'||report.reviewStatus==='reviewed',409,'未复核草稿发送政策待定或要求复核，禁止真实投递。');requireThat(recipients.every(recipient=>recipient.verified&&!/\.example$|\.invalid$/.test(recipient.email)),409,'真实收件人尚未核验。');throw new AppError(409,'真实邮件服务尚未接入并验收。Demo 仅支持 dry-run 预览。');}
     const pdfRow=db().prepare('SELECT pdf FROM reports WHERE case_id=? AND version=?').get(record.id,version);requireThat(pdfRow?.pdf instanceof Uint8Array&&pdfRow.pdf.length>500&&report.fullText.length>200,409,'正文或 PDF 不完整，不能生成邮件任务。');
-    transaction(()=>{let approval=db().prepare('SELECT id FROM approvals WHERE case_id=? AND report_version=? AND recipient_fingerprint=?').get(record.id,version,recipientFingerprint(record));if(!approval){const approvalId=id();db().prepare('INSERT INTO approvals VALUES(?,?,?,?,?,?,?)').run(approvalId,record.id,version,report.snapshotId,recipientFingerprint(record),user.id,now());approval={id:approvalId};}for(const recipient of recipientsFor(record)){const preview=new DryRunMailProvider().preview({idempotencyKey:`${record.id}:${version}:${recipient.email}`,recipient:recipient.email,recipientVerified:recipient.verified,body:report.fullText,pdf:pdfRow.pdf as Uint8Array,version,snapshotId:report.snapshotId,approvedSnapshotId:report.snapshotId,reviewed:report.reviewStatus==='reviewed',policy:settings.unreviewedSendPolicy});const job:NotificationJob={id:id(),caseId:record.id,reportVersion:version,recipient:preview.recipient,status:'dry_run',body:preview.body,attachmentUrl:`/api/report?caseId=${record.id}&version=${version}&format=pdf`,approvalId:String(approval.id),attempts:0,error:null};db().prepare('INSERT OR IGNORE INTO notification_jobs VALUES(?,?,?,?,?,?,?)').run(job.id,record.id,version,recipient.email,'full_report',job.approvalId,pack(job));}audit(user.id,record.id,'send.approved_dry_run',{version});});return json({ok:true});
+    transaction(()=>{let approval=db().prepare('SELECT id FROM approvals WHERE case_id=? AND report_version=? AND recipient_fingerprint=?').get(record.id,version,fingerprint);if(!approval){const approvalId=id();db().prepare('INSERT INTO approvals VALUES(?,?,?,?,?,?,?)').run(approvalId,record.id,version,report.snapshotId,fingerprint,user.id,now());approval={id:approvalId};}for(const recipient of recipients){const preview=new DryRunMailProvider().preview({idempotencyKey:`${record.id}:${version}:${recipient.email}`,recipient:recipient.email,recipientVerified:recipient.verified,body:report.fullText,pdf:pdfRow.pdf as Uint8Array,version,snapshotId:report.snapshotId,approvedSnapshotId:report.snapshotId,reviewed:report.reviewStatus==='reviewed',policy:settings.unreviewedSendPolicy});const job:NotificationJob={id:id(),caseId:record.id,reportVersion:version,recipient:preview.recipient,status:'dry_run',body:preview.body,attachmentUrl:`/api/report?caseId=${record.id}&version=${version}&format=pdf`,approvalId:String(approval.id),attempts:0,error:null};db().prepare('INSERT OR IGNORE INTO notification_jobs VALUES(?,?,?,?,?,?,?)').run(job.id,record.id,version,recipient.email,'full_report',job.approvalId,pack(job));}audit(user.id,record.id,'send.approved_dry_run',{version});});return json({ok:true});
   }
   if(name==='cancelSend'){const record=caseFor(user,str(input,'caseId'),true);audit(user.id,record.id,'send.cancelled',{version:record.reportVersion});return json({ok:true});}
   if(name==='retryNotification'){const job=docs<NotificationJob>('SELECT doc FROM notification_jobs WHERE id=?',str(input,'jobId'))[0];requireThat(job,404,'任务不存在。');caseFor(user,job.caseId,true);requireThat(job.status!=='unknown',409,'投递状态未知，需先向服务商对账，禁止盲目重发。');requireThat(!['accepted','delivered'].includes(job.status),409,'已接受或送达的目标不会重发。');requireThat(job.status==='dry_run',409,'真实投递尚未启用。');return json({ok:true});}

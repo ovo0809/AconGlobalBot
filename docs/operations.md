@@ -2,7 +2,9 @@
 
 ## 数据布局与一致性备份
 
-代码、规则、合成场景保存在 Git；环境配置在未跟踪的 `.env.local`；SQLite 默认 `data/aeconn.sqlite`。PDF 存在 SQLite BLOB 中，与报告版本一起备份。SQLite 使用 WAL、外键与幂等唯一约束；当前 schema 版本通过 `PRAGMA user_version=2` 标识，首次访问自动迁移／建库。
+代码、规则、合成场景保存在 Git；环境配置在未跟踪的 `.env.local`；SQLite 默认 `data/aeconn.sqlite`。PDF 存在 SQLite BLOB 中，与报告版本一起备份。SQLite 使用 WAL、外键与幂等唯一约束；首次访问按代码中的当前 schema 自动迁移／建库，不要凭本文猜测固定版本号。
+
+Google Drive 的 OAuth 客户端 JSON 和 Windows CurrentUser DPAPI 加密的 refresh token 不在业务 SQLite 中，也不随 `npm run backup` 迁移。换电脑或 Windows 用户后必须重新用预期账号完成 Drive 只读授权。不要复制旧用户的加密令牌、把客户端 JSON 放进仓库，或把 Codex／浏览器自身的 Drive 登录当作 Demo 授权。具体流程见 [Google Drive 只读参考资料](google-drive.md)。
 
 服务运行中使用 `npm run backup -- <新文件路径>`，脚本调用 Node 官方 SQLite online backup 并进行 `integrity_check`。不要仅复制写入中的 `.sqlite` 主文件。备份同时包含账号哈希、会话、案例、最终转写、事实、最终提取标记、报告任务、报告、批准、通知和审计记录，请按敏感资料保管，即使当前只是合成数据。
 
@@ -17,6 +19,7 @@
 3. 用 restore 写入新路径，配置环境，先用相同模型／规则启动。
 4. 检查两个顾问隔离、Charles 队列、历史最终消息、报告版本、PDF、两份 dry-run 任务及备份完整性。
 5. 然后单独验收模型切换、真实语音及新手机设备；更换设备后必须重新验证麦克风、浏览器和实时会话行为。
+6. 如需 Drive 参考资料，在新电脑以指定账号重新授权，核对目录、已导入记录、批准范围和一条合成问题的检索结果。业务 SQLite 中的导入与批准记录可以恢复，OAuth 授权必须重新建立。
 
 ## 报告后台任务与重启
 
@@ -43,9 +46,9 @@ OPENAI_MODEL=gpt-6-luna
 OPENAI_REALTIME_MODEL=gpt-realtime-2.1
 ```
 
-安全密钥已写入本机环境且未进入 Git。不要读取、打印、提交、粘贴或复制密钥到文档。真实模型列表请求 HTTP 200，只证明认证成功；项目真实 InterviewAgent 请求随后因 `credit_balance_exhausted`／`insufficient_quota` 返回 HTTP 429，没有生成回复或事实。模型列表中可见 `gpt-6-luna`、`gpt-realtime-2.1` 不等于推理或实时语音已验收。Gemini 变量与适配器继续保留，可作为单独验证的可选 Provider。
+安全密钥只允许写入本机环境且不得进入 Git。不要读取、打印、提交、粘贴或复制密钥到文档。模型列表可见和认证成功不等于推理或实时语音已验收。Gemini 变量与适配器继续保留，可作为单独验证的可选 Provider；每次实际结果按日期、账户、模型和环境记入验证记录。
 
-下一步先在对应 API 账户补充可用余额／额度，再用同一合成输入重试文字 InterviewAgent；成功后继续验证完整访谈、最终事实、后台报告与 PDF。随后再单独验证实时音频，最后进入手机矩阵。模拟测试、认证请求、真实推理、实时音频和目标手机测试必须分别记录；任何一层通过都不能替代下一层。
+受控验证按文字 InterviewAgent、完整访谈与事实、后台报告与 PDF、实时音频、目标手机矩阵分层执行。模拟测试、认证请求、真实推理、实时音频和目标手机测试必须分别记录；任何一层通过都不能替代下一层。账户余额、权限或设备条件不足时记录实际阻塞，不把旧结果继续写成当前状态。
 
 ## 手机 HTTPS
 
