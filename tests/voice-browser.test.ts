@@ -6,6 +6,7 @@ function waitUntil(check:()=>boolean,timeoutMs=2_500){return new Promise<void>((
 
 function installConnectedBrowserFakes(t:{after(fn:()=>void):void}){
   let stopped=0,closedContexts=0;
+  const mic={onaudioprocess:null as ((event:{inputBuffer:{getChannelData:()=>Float32Array}})=>void)|null};
   let playbackClock=0;
   let resumePlayback:Promise<void>|null=null;
   const sources:Array<{buffer:{duration:number}|null;startedAt:number|null;stopped:boolean;onended:(()=>void)|null;end:()=>void}>=[];
@@ -18,7 +19,7 @@ function installConnectedBrowserFakes(t:{after(fn:()=>void):void}){
     sampleRate=48_000;destination={};
     get currentTime(){return playbackClock;}
     constructor(private options?:{sampleRate?:number}){}
-    async resume(){if(this.options?.sampleRate&&resumePlayback)await resumePlayback;} createMediaStreamSource(){return connectable;} createGain(){return {...connectable,gain:{value:1}};} createScriptProcessor(){return {...connectable,onaudioprocess:null};}
+    async resume(){if(this.options?.sampleRate&&resumePlayback)await resumePlayback;} createMediaStreamSource(){return connectable;} createGain(){return {...connectable,gain:{value:1}};} createScriptProcessor(){return Object.assign(mic,connectable);}
     createBuffer(_channels:number,length:number,rate:number){return {duration:length/rate,getChannelData:()=>new Float32Array(length)};}
     createBufferSource(){
       const source={buffer:null as {duration:number}|null,startedAt:null as number|null,stopped:false,onended:null as (()=>void)|null,connect(){},disconnect(){},start(at:number){this.startedAt=at;},stop(){this.stopped=true;queueMicrotask(()=>this.onended?.());},end(){this.onended?.();}};
@@ -44,7 +45,7 @@ function installConnectedBrowserFakes(t:{after(fn:()=>void):void}){
   Object.defineProperty(globalThis,'AudioContext',{configurable:true,value:FakeAudioContext});
   Object.defineProperty(globalThis,'WebSocket',{configurable:true,value:FakeWebSocket});
   Object.defineProperty(globalThis,'fetch',{configurable:true,value:async()=>new Response(JSON.stringify({token:`token-${++tokens}`}),{status:200,headers:{'content-type':'application/json'}})});
-  return {instances,sources,track,getUserMedia,setClock:(seconds:number)=>{playbackClock=seconds;},deferPlayback:(promise:Promise<void>)=>{resumePlayback=promise;},get stopped(){return stopped;},get closedContexts(){return closedContexts;},get tokens(){return tokens;}};
+  return {instances,sources,track,getUserMedia,emit:(samples:Float32Array)=>mic.onaudioprocess?.({inputBuffer:{getChannelData:()=>samples}}),setClock:(seconds:number)=>{playbackClock=seconds;},deferPlayback:(promise:Promise<void>)=>{resumePlayback=promise;},get stopped(){return stopped;},get closedContexts(){return closedContexts;},get tokens(){return tokens;}};
 }
 
 const pcm100ms=Buffer.alloc(4_800).toString('base64');
@@ -274,4 +275,48 @@ test('ready handshakes do not reset the finite reconnect budget',async(t)=>{
   await new Promise(resolve=>setTimeout(resolve,600));
   assert.equal(fake.instances.length,3);assert.equal(fake.tokens,3);assert.equal(client.state,'error');
   await client.pause();
+});
+
+function audioPackets(sent:string[]){
+  return sent.map(item=>JSON.parse(item)).filter(item=>item.audio).map(item=>Buffer.from(item.audio,'base64'));
+}
+
+test('stopping after 1.08s delivers the last 80ms before end, without extra audio',async t=>{
+  const fake=installConnectedBrowserFakes(t);
+  const client=new BrowserVoiceClient({csrf:'test'});
+  await client.start();
+  const socket=fake.instances[0];
+  socket.serverEvent({type:'ready',inputSampleRate:24_000});
+  for(let block=0;block<405;block++)fake.emit(new Float32Array(128).fill(block===404?0.75:0));
+  await client.stopAll();
+  socket.serverClose(1000);
+  const packets=audioPackets(socket.sent);
+  assert.equal(packets.reduce((n,p)=>n+p.length/2,0),25_920);
+  assert.deepEqual(packets.map(p=>p.length/2),[...Array(10).fill(2400),1920]);
+  assert.ok(packets.at(-1)!.readInt16LE(-2+packets.at(-1)!.length)>20_000);
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)!),{audioStreamEnd:true});
+});
+
+test('mute and pause seal only the captured audio, never muted input or abandoned sockets',async t=>{
+  const fake=installConnectedBrowserFakes(t);
+  const client=new BrowserVoiceClient({csrf:'test'});
+  await client.start();
+  const first=fake.instances[0];
+  first.serverEvent({type:'ready',inputSampleRate:16_000});
+  fake.emit(new Float32Array(960).fill(0.8));
+  first.serverClose();
+  await waitUntil(()=>fake.instances.length===2);
+  const socket=fake.instances[1];
+  fake.emit(new Float32Array(4800).fill(0.8));
+  socket.serverEvent({type:'ready',inputSampleRate:16_000});
+  fake.emit(new Float32Array(1440).fill(0.3));
+  client.setMuted(true);
+  fake.emit(new Float32Array(4800).fill(0.8));
+  client.setMuted(false);
+  fake.emit(new Float32Array(2400).fill(-0.3));
+  await client.pause();
+  const packets=audioPackets(socket.sent);
+  assert.deepEqual(packets.map(p=>p.length/2),[480,800]);
+  assert.ok(packets[0].readInt16LE(0)>0&&packets[1].readInt16LE(0)<0);
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)!),{audioStreamEnd:true});
 });

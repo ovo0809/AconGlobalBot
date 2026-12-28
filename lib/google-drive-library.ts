@@ -77,7 +77,71 @@ export async function importDriveDocument(user:User,caseId:string,fileId:string,
     db().prepare('INSERT INTO drive_documents VALUES(?,?,?,?)').run(document.id,user.orgId,caseId,pack(document));audit(user.id,caseId,'drive.document_imported',{documentId:document.id,fileId});return document;
   });
 }
-export function editDriveDocument(user:User,input:{action:'save'|'approve'|'withdraw'|'delete';id:string;version:number;reviewedText?:string;note?:string;confirmed?:boolean;allowAcrossCases?:boolean}):DriveDocument{
+/** Store a previously extracted text selection for review only. Client-supplied
+ * metadata never authorizes retrieval. Approval verifies the live Drive file. */
+export function stageDriveResearch(user:User,caseId:string,input:Record<string,unknown>):DriveDocument {
+  ensureTables();
+  return transaction(()=>{
+    reviewer(user);assignedCase(user,caseId);
+    const field=(key:string,max:number)=>{
+      const value=input[key];
+      requireThat(typeof value==='string'&&value.trim()&&value.length<=max,400,'研究来源信息不完整或过长。');
+      return value.trim();
+    };
+    const file:DriveFile={id:field('id',200),name:field('name',512),mimeType:field('mimeType',128),
+      modifiedTime:field('modifiedTime',40),version:field('version',30),size:input.size===null?null:field('size',24),
+      webViewLink:null,canDownload:false,trashed:false};
+    requireThat(/^[A-Za-z0-9_-]+$/.test(file.id)&&TEXT_TYPES.has(file.mimeType)&&/^\d+$/.test(file.version)
+      &&(file.size===null||/^\d+$/.test(file.size))&&Number.isFinite(Date.parse(file.modifiedTime)),400,'研究文件格式或版本无效。');
+    const originalText=text(field('originalText',16000)),reviewedText=text(field('reviewedText',16000)),sourceNote=text(field('sourceNote',1000));
+    const entries=docs<DriveDocument>('SELECT doc FROM drive_documents WHERE org_id=?',user.orgId);
+    const prior=entries.find(d=>d.caseId===caseId&&d.file.id===file.id&&d.state!=='deleted');
+    if(prior){
+      requireThat(prior.researchExcerpt&&prior.file.version===file.version&&prior.originalText===originalText,409,'已有其他版本，请在资料库核对，未覆盖现有记录。');
+      return prior;
+    }
+    requireThat(entries.length<MAX_DOCUMENTS,409,'Drive 资料数量达到上限。');
+    const doc:DriveDocument={id:randomUUID(),caseId,title:file.name.slice(0,120),file,state:'needs_review',version:1,
+      originalText,reviewedText,sourceNote,scope:'case',researchExcerpt:true,events:[]};
+    event(doc,user.id,'research_staged','已导入研究摘录和待核稿。原件及版本需在人工批准时在线核对。');
+    db().prepare('INSERT INTO drive_documents VALUES(?,?,?,?)').run(doc.id,user.orgId,caseId,pack(doc));
+    audit(user.id,caseId,'drive.research_staged',{documentId:doc.id,version:file.version});
+    return doc;
+  });
+}
+
+type DriveEdit={action:'save'|'approve'|'withdraw'|'delete';id:string;version:number;reviewedText?:string;note?:string;confirmed?:boolean;allowAcrossCases?:boolean};
+
+// A staged excerpt carries no download grant. Only the current Google response
+// supplies that permission, independently of the recorded research version.
+function matchesResearchSource(archived:DriveFile,live:DriveFile){
+  return live.canDownload&&!live.trashed&&live.name===archived.name&&live.id===archived.id
+    &&live.version===archived.version&&live.modifiedTime===archived.modifiedTime
+    &&live.mimeType===archived.mimeType&&live.size===archived.size;
+}
+export async function verifyAndApproveDriveResearch(user:User,input:DriveEdit,options:DriveReadOptions={}):Promise<DriveDocument>{
+  ensureTables();
+  requireThat(input.action==='approve'&&input.confirmed===true,400,'请先人工确认复核稿与范围。');
+  const doc=documentFor(user,input.id);
+  if(!doc.researchExcerpt)return editDriveDocument(user,input);
+  requireThat(doc.version===input.version&&doc.state!=='deleted',409,'研究摘录已更新，请刷新。');
+  const token=options.accessToken??await driveAccessToken(user.orgId);
+  const client=options.client??new GoogleDriveClient();
+  const file=await client.getFile(token,doc.file.id);
+  requireThat(matchesResearchSource(doc.file,file),409,'Drive 原件已变化或失权，未批准。请重新核对原件。');
+  const body=await client.readText(token,file);
+  const normalize=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'');
+  const raw=normalize(body.text);
+  requireThat(body.version===file.version&&doc.originalText.split(/\r?\n/).filter(s=>s.trim()).every(s=>raw.includes(normalize(s))),409,'研究摘录与 Drive 正文不一致，未批准。');
+  const latest=await client.getFile(token,file.id);
+  requireThat(sameFile(file,latest)&&latest.name===file.name&&latest.canDownload&&!latest.trashed,409,'核对期间 Drive 文件已变化，未批准。');
+  return applyDriveEdit(user,input,latest);
+}
+
+export function editDriveDocument(user:User,input:DriveEdit):DriveDocument{
+  return applyDriveEdit(user,input);
+}
+function applyDriveEdit(user:User,input:DriveEdit,verifiedFile?:DriveFile):DriveDocument{
   ensureTables();return transaction(()=>{
     const document=documentFor(user,input.id);requireThat(document.state!=='deleted',404,'Drive 资料不存在。');requireThat(document.version===input.version,409,'Drive 资料已更新，请刷新后重试。');
     const note=(input.note??'').trim();requireThat(note.length<=1000,400,'复核说明过长。');
@@ -90,6 +154,12 @@ export function editDriveDocument(user:User,input:{action:'save'|'approve'|'with
       if(input.action==='approve')requireThat(input.confirmed===true,400,'请确认已核对原资料。');
       document.reviewedText=content;document.version++;document.state='needs_review';
       if(input.action==='approve'){
+        if(document.researchExcerpt){
+          requireThat(verifiedFile&&matchesResearchSource(document.file,verifiedFile),409,'研究摘录必须通过在线原件核验。');
+          document.file=verifiedFile;
+          document.checkedAt=now();
+          event(document,user.id,'research_checked','Drive 原件、版本和摘录已核对。');
+        }
         document.scope=input.allowAcrossCases===true?'organization':'case';document.state='approved';
         document.revision=hash({file:document.file,content,scope:document.scope,version:document.version,actorId:user.id});
         event(document,user.id,'approved',note||'复核者已确认原资料与参考范围。');
@@ -139,7 +209,7 @@ export async function approvedDriveDocuments(caseId:string,options:DriveReadOpti
     if(!snapshotRow){options.onNotice?.('Google Drive 批准快照缺失，本次跳过该资料。');continue;}
     const snapshot=unpack<DriveSnapshot>(snapshotRow.doc);
     output.push({title:document.title,path:`drive/${document.id}/${document.title}.txt`,url:`/api/google-drive?id=${document.id}&revision=${snapshot.revision}`,revision:snapshot.revision,
-      content:`来源文件：${snapshot.file.id}\n来源版本：${snapshot.file.version}\n来源修改时间：${snapshot.file.modifiedTime}\n提取范围：纯文本，不含嵌入图像、视频及版面。\n来源说明：${snapshot.sourceNote}\n${snapshot.reviewedText}`,reviewStatus:'reference_only'});
+      content:snapshot.reviewedText,reviewStatus:'reference_only'});
   }
   return output;
 }

@@ -1,3 +1,4 @@
+import vocabulary from './insurance-vocabulary.json' with {type:'json'};
 import { beginUsage, completeUsage, recordUsage, UsageBudgetError } from './ai-usage';
 import { recordUsageCompletion } from './usage-reconciliation';
 import { validateRecordingWav } from './recording-audio';
@@ -11,6 +12,7 @@ const MAX_SEGMENT_TEXT=4_000;
 const MAX_TRANSCRIPT_TEXT=200_000;
 const WHISPER_MICROS_PER_SECOND=100;
 const WHISPER_PROMPT_MAX_BYTES=220;
+
 
 export type RecordingTranscriptionProvider='mock'|'openai';
 export interface RecordingTranscriptionSegment {startSeconds:number;endSeconds:number;text:string}
@@ -70,11 +72,20 @@ function comparableTranscript(value:string){
   return normalized.join('');
 }
 
-function previousChunkPrompt(value:string|undefined):string|undefined {
-  const text=value?.trim();if(!text)return;
+function unicodeSuffix(value:string,maxBytes:number):string {
+  if(maxBytes<=0)return '';
+  const text=value.trim();if(!text)return '';
   const chars=Array.from(text);let bytes=0,start=chars.length;
-  while(start>0){const size=new TextEncoder().encode(chars[start-1]).byteLength;if(bytes+size>WHISPER_PROMPT_MAX_BYTES)break;bytes+=size;start--;}
+  while(start>0){const size=new TextEncoder().encode(chars[start-1]).byteLength;if(bytes+size>maxBytes)break;bytes+=size;start--;}
   return chars.slice(start).join('');
+}
+
+function whisperPrompt(previousText:string|undefined,includePreviousText:boolean):string {
+  if(!includePreviousText)return vocabulary.prompt;
+  const prefix=`${vocabulary.prompt} 上文：`;
+  const available=WHISPER_PROMPT_MAX_BYTES-new TextEncoder().encode(prefix).byteLength;
+  const suffix=unicodeSuffix(previousText??'',available);
+  return suffix?`${prefix}${suffix}`:vocabulary.prompt;
 }
 
 function parseResponse(value:unknown,localDuration:number,allowChunkTimingFallback=false):RecordingTranscriptionResult{
@@ -105,9 +116,12 @@ function parseResponse(value:unknown,localDuration:number,allowChunkTimingFallba
   }
   const transcript=typeof result.text==='string'?result.text.trim():'';
   if(transcript.length>MAX_TRANSCRIPT_TEXT)throw new RecordingTranscriptionError('转写服务返回的文字过长。','RECORDING_RESPONSE_INVALID','unknown');
-  const comparableFull=transcript&&segments.length?comparableTranscript(transcript):'';
-  const comparableSegments=transcript&&segments.length?comparableTranscript(segments.map(segment=>segment.text).join(' ')):'';
-  const contentDiffers=Boolean(transcript&&segments.length&&comparableFull!==comparableSegments);
+  // Avoid two full Unicode normalization passes when the verified segment text is identical.
+  const joined=transcript&&segments.length?segments.map(segment=>segment.text).join(' '):'';
+  const compare=Boolean(joined&&joined!==transcript);
+  const comparableFull=compare?comparableTranscript(transcript):'';
+  const comparableSegments=compare?comparableTranscript(joined):'';
+  const contentDiffers=comparableFull!==comparableSegments;
   const completeTranscriptExtendsSegments=contentDiffers&&comparableSegments.length>0&&comparableFull.length>comparableSegments.length&&comparableFull.startsWith(comparableSegments);
   if(needsChunkTiming&&allowChunkTimingFallback){
     if(!transcript||transcript.length>MAX_SEGMENT_TEXT)throw new RecordingTranscriptionError('逐句时间无法核对，且整段转写为空或过长。','RECORDING_RESPONSE_INVALID','unknown');
@@ -158,8 +172,7 @@ export async function transcribeRecordingChunk(input:{
     form.append('model',config.model);
     form.append('response_format','verbose_json');
     form.append('timestamp_granularities[]','segment');
-    const prompt=input.allowChunkTimingFallback?previousChunkPrompt(input.previousText):undefined;
-    if(prompt)form.append('prompt',prompt);
+    form.append('prompt',whisperPrompt(input.previousText,Boolean(input.allowChunkTimingFallback)));
     requestStarted=true;
     response=await fetch(OPENAI_TRANSCRIPTIONS_ENDPOINT,{method:'POST',headers:{Authorization:`Bearer ${config.apiKey}`},body:form,signal:AbortSignal.timeout(OPENAI_TIMEOUT_MS)});
     const requestId=safeRequestId(response.headers.get('x-request-id'));

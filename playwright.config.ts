@@ -24,6 +24,7 @@ export default defineConfig({
       DATABASE_PATH: './tmp/e2e.sqlite',
       DEMO_PASSWORD: 'AeconnDemo!2026',
       MAIL_MODE: 'dry_run',
+      REVIEW_MAIL_MODE: 'dry_run',
       LLM_PROVIDER: 'mock',
       VOICE_PROVIDER: 'mock',
       RECORDING_PROVIDER: 'mock',

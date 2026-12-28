@@ -42,10 +42,10 @@ function base64ToInt16(value: string) {
 
 function downsampleToPcm16(input: Float32Array, inputRate: number, outputRate = 16_000) {
   const ratio = inputRate / outputRate;
-  const output = new Int16Array(Math.max(1, Math.floor(input.length / ratio)));
+  const output = new Int16Array(Math.max(1, Math.floor(input.length * outputRate / inputRate)));
   for (let index = 0; index < output.length; index += 1) {
     const start = Math.floor(index * ratio);
-    const end = Math.min(input.length, Math.floor((index + 1) * ratio));
+    const end = Math.min(input.length, Math.max(start + 1, Math.floor((index + 1) * ratio)));
     let sum = 0;
     for (let cursor = start; cursor < end; cursor += 1) sum += input[cursor];
     const sample = Math.max(-1, Math.min(1, sum / Math.max(1, end - start)));
@@ -82,7 +82,7 @@ export class BrowserVoiceClient {
   private replayScheduling=false;
   private replayResolve:((completed:boolean)=>void)|null=null;
   private reconnectAttempts = 0;
-  private captureChunks: Float32Array[] = [];
+  private captureBuffer = new Float32Array(0);
   private captureFrames = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -154,24 +154,35 @@ export class BrowserVoiceClient {
     }
   }
 
+  // Send the captured tail before end-of-stream. Never carry PCM to another socket.
+  private sendCapturedAudio() {
+    const count = this.captureFrames;
+    this.captureFrames = 0;
+    if (!count || !this.captureContext || this.socket?.readyState !== WebSocket.OPEN) return;
+    const pcm = downsampleToPcm16(this.captureBuffer.subarray(0, count), this.captureContext.sampleRate, this.inputSampleRate);
+    this.socket.send(JSON.stringify({ audio: bytesToBase64(pcm) }));
+  }
+
   private async startCapture() {
     if (!this.stream) return;
     this.captureContext = new AudioContext({ latencyHint: 'interactive' });
     await this.captureContext.resume();
     const source = this.captureContext.createMediaStreamSource(this.stream);
+    // Exact 100 ms windows keep input phase stable across arbitrary Worklet blocks.
+    const buffer = new Float32Array(Math.max(1, Math.round(this.captureContext.sampleRate / 10)));
+    this.captureBuffer = buffer;
+    this.captureFrames = 0;
     const emit = (samples: Float32Array) => {
-      if (this.isMuted || this.replaying || this.socket?.readyState !== WebSocket.OPEN || this.voiceState === 'connecting') return;
-      this.captureChunks.push(samples.slice());
-      this.captureFrames += samples.length;
-      const inputRate = this.captureContext?.sampleRate || 48_000;
-      if (this.captureFrames < inputRate / 10) return;
-      const joined = new Float32Array(this.captureFrames);
+      if (this.captureBuffer !== buffer || this.intentionallyClosed || this.paused || this.isMuted || this.replaying ||
+          this.socket?.readyState !== WebSocket.OPEN || !['listening','thinking','speaking'].includes(this.voiceState)) return;
       let offset = 0;
-      for (const chunk of this.captureChunks) { joined.set(chunk, offset); offset += chunk.length; }
-      this.captureChunks = [];
-      this.captureFrames = 0;
-      const pcm = downsampleToPcm16(joined, inputRate, this.inputSampleRate);
-      this.socket.send(JSON.stringify({ audio: bytesToBase64(pcm) }));
+      while (offset < samples.length) {
+        const size = Math.min(buffer.length - this.captureFrames, samples.length - offset);
+        buffer.set(samples.subarray(offset, offset + size), this.captureFrames);
+        offset += size;
+        this.captureFrames += size;
+        if (this.captureFrames === buffer.length) this.sendCapturedAudio();
+      }
     };
     this.silentGain = this.captureContext.createGain();
     this.silentGain.gain.value = 0;
@@ -218,6 +229,7 @@ export class BrowserVoiceClient {
       if (this.drainCloseTimer) clearTimeout(this.drainCloseTimer);
       this.drainCloseTimer = null;
       this.socket = null;
+      this.captureFrames = 0;
       this.stopPlayback();
       this.discardReplay();
       if (!this.intentionallyClosed && !this.paused && event.code !== 1000 && this.reconnectAttempts < 2) {
@@ -290,7 +302,7 @@ export class BrowserVoiceClient {
       this.outputComplete=true;
       this.finishPlaybackIfReady();
     }
-    else if (event.type === 'reconnecting') { this.stopPlayback();this.discardReplay();this.setState('reconnecting'); }
+    else if (event.type === 'reconnecting') { this.captureFrames=0;this.stopPlayback();this.discardReplay();this.setState('reconnecting'); }
     else if (event.type === 'ending' && !this.intentionallyClosed) void this.stopAll();
     else if (event.type === 'unavailable' || event.type === 'error') {
       this.terminalError(this.serverReason(event));
@@ -343,14 +355,14 @@ export class BrowserVoiceClient {
     this.setState('thinking');
     return true;
   }
-  setMuted(muted: boolean) { this.isMuted = muted; for (const track of this.stream?.getAudioTracks() || []) track.enabled = !muted&&!this.replaying; }
+  setMuted(muted: boolean) { if(muted&&!this.isMuted)this.sendCapturedAudio(); this.isMuted = muted; for (const track of this.stream?.getAudioTracks() || []) track.enabled = !muted&&!this.replaying; }
   private clearReplayAvailability(){if(this.replayAudio)this.options.onReplayAvailable?.(null);this.replayAudio=null;}
   private discardReplay(){this.clearReplayAvailability();this.pendingReplay=null;this.finalAssistantEventId=null;this.currentAudioEventId=null;}
   private finishReplay(completed:boolean){
     if(!this.replaying)return;
     this.replaying=false;
     for(const track of this.stream?.getAudioTracks()||[])track.enabled=!this.isMuted;
-    this.captureChunks=[];this.captureFrames=0;
+    this.captureFrames=0;
     this.options.onReplayState?.(false);
     const resolve=this.replayResolve;this.replayResolve=null;resolve?.(completed);
   }
@@ -366,7 +378,7 @@ export class BrowserVoiceClient {
   async replayLast(eventId:string) {
     const replay=this.replayAudio;
     if(!replay||replay.eventId!==eventId||this.replaying||this.voiceState!=='listening'||this.pendingPlaybackChunks||this.playbackSources.size)return false;
-    this.replaying=true;this.captureChunks=[];this.captureFrames=0;
+    this.replaying=true;this.captureFrames=0;
     for(const track of this.stream?.getAudioTracks()||[])track.enabled=false;
     this.options.onReplayState?.(true);
     const generation=this.playbackGeneration;
@@ -406,6 +418,7 @@ export class BrowserVoiceClient {
     if(this.readyTimer)clearTimeout(this.readyTimer);
     this.readyTimer=null;
     if (this.socket?.readyState === WebSocket.OPEN) {
+      if (final || this.paused) this.sendCapturedAudio();
       this.socket.send(JSON.stringify({ audioStreamEnd: true }));
       if (!keepSocket) this.socket.close(1000, final ? 'ended' : 'paused');
     }
@@ -417,7 +430,7 @@ export class BrowserVoiceClient {
     this.stream = null;
     await this.captureContext?.close().catch(() => undefined); await this.playbackContext?.close().catch(() => undefined);
     this.captureContext = null; this.playbackContext = null;
-    this.captureChunks = []; this.captureFrames = 0;
+    this.captureBuffer = new Float32Array(0); this.captureFrames = 0;
     window.removeEventListener('pagehide', this.pageHide);
   }
 }

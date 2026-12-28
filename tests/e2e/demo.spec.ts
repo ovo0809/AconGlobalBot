@@ -160,7 +160,9 @@ test('顾问建档、受限访谈、报告与 dry-run 通知完整流程', async
   await expect(page.locator('.report-sections details').first()).toBeInViewport();
   await page.screenshot({path:join(process.cwd(),'tmp','report-readability','mobile.png')});
   await page.setViewportSize({width:1440,height:900});
-  await page.getByRole('button', { name: '提交 Charles 复核' }).click();
+  await page.getByRole('button', { name: '发给 Charles 审批' }).click();
+  await expect(page.getByText('已交给 Charles，等待批准')).toBeVisible();
+  await expect(page.getByText('演示模式，邮件未寄出')).toBeVisible();
   await page.getByRole('button', { name: '通知预览' }).click();
   await expect(page.getByText('当前仅预览，不会实际发送')).toBeVisible();
   await page.getByRole('button', { name: '确认发送（仅预览）' }).click();
@@ -174,10 +176,9 @@ test('顾问建档、受限访谈、报告与 dry-run 通知完整流程', async
 test('Charles 复核与管理员配置保持角色边界', async ({ page }) => {
   await login(page, 'charles@aeconn.example');
   await expect(page.getByRole('heading', { name: clientName, exact: true })).toBeVisible();
-  await page.getByRole('button', { name: /内部报告/ }).click();
-  await page.getByLabel('复核理由／备注').fill('已核对事实来源与缺失项，允许进入人工后续流程。');
-  await page.getByRole('button', { name: '确认复核' }).click();
-  await expect(page.getByText('复核已完成')).toBeVisible();
+  await expect(page.getByText('我已核对这份报告，同意批准')).toBeVisible();
+  await page.getByRole('button', { name: '批准这份报告' }).click();
+  await expect(page.getByText('已批准这份报告')).toBeVisible();
   await logout(page);
 
   await login(page, 'admin@aeconn.example');

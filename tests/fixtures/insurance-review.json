@@ -1,0 +1,20 @@
+[
+  {"id":"01","role":"advisor","reference":"您好，今天想先了解哪一種保險？","replay":"您好，今天想先了解哪一种保险？"},
+  {"id":"02","role":"customer","reference":"我想先了解長期照護，因為我不想讓孩子有負擔。","replay":"我想先了解长期护理，因为我不想让孩子有负担。"},
+  {"id":"03","role":"advisor","reference":"您想了解 I U L，還是定期壽險？","replay":"您想了解 i u l，还是定期寿险？","term":"IUL"},
+  {"id":"04","role":"customer","reference":"我有一份 I U L，每個月繳三百美元。","replay":"我有一份 i u l，每个月缴三百美元。","term":"IUL","amount":"300","period":"每月"},
+  {"id":"05","role":"customer","reference":"我想再看看 L T C，保費每年一千二百美元。","replay":"我想再看看 L T C，保费每年一千二百美元。","term":"LTC","amount":"1200","period":"每年"},
+  {"id":"06","role":"advisor","reference":"您希望每季繳費，還是每半年繳費？","replay":"您希望每季缴费，还是每半年缴费？"},
+  {"id":"07","role":"customer","reference":"我可以每季支付七百五十美元。","replay":"我可以每季支付七百五十美元。","term":null,"amount":"750","period":"每季度"},
+  {"id":"08","role":"advisor","reference":"如果每月五百美元，您能接受嗎？","replay":"如果每月五百美元，您能接受吗？","term":null,"amount":"500","period":"每月"},
+  {"id":"09","role":"customer","reference":"不是五百美元，是每月三百美元。","replay":"不是五百美元，是每月三百美元。","term":null,"amount":null,"period":null,"flag":"correction"},
+  {"id":"10","role":"customer","reference":"我打算每年繳兩千美元，繳費十年。","replay":"我打算每年缴两千美元，缴费十年。","term":null,"amount":"2000","period":"每年","flag":"duration"},
+  {"id":"11","role":"advisor","reference":"您考慮過年金嗎？","replay":"您考虑过年金吗？","term":"年金"},
+  {"id":"12","role":"customer","reference":"我可以一次性支付兩萬五千美元。","replay":"我可以一次性支付两万五千美元。","term":null,"amount":"25000","period":"一次性"},
+  {"id":"13","role":"customer","reference":"我的預算是三百美元。","replay":"我的预算是三百美元。","term":null,"amount":"300","period":null,"flag":"unknown"},
+  {"id":"14","role":"advisor","reference":"您想了解 D I 的保障範圍嗎？","replay":"您想了解 D I 的保障范围吗？","term":"DI"},
+  {"id":"15","role":"customer","reference":"My premium is three hundred dollars per month.","replay":"My premium is three hundred dollars per month.","term":"premium","amount":"300","period":"每月"},
+  {"id":"16","role":"advisor","reference":"Do you prefer term life or whole life?","replay":"Do you prefer term life or whole life?","term":"term life"},
+  {"id":"17","role":"customer","reference":"I pay twelve hundred dollars annually.","replay":"I pay twelve hundred dollars annually.","term":null,"amount":"1200","period":"每年"},
+  {"id":"18","role":"customer","reference":"I am interested in an annuity.","replay":"I am interested in an annuity.","term":"annuity"}
+]

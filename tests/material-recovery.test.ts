@@ -27,6 +27,55 @@ test('automatic repair keeps source offsets, writes ahead, and never repeats com
   await recoverMaterialCoverage({...input,state:result},{transcribe:async()=>{throw Error('must not replay');},frames:noFrames});assert.equal(calls,2);
 });
 
+test('rendering removes adjacent Chinese and numeric boundary repeats without deleting new words',()=>{
+  const part=audioPart();part.transcription!.segments=[{startSeconds:0,endSeconds:4,text:'客户预算 300 美元'}];
+  const check:MaterialAutoCheck={version:1,status:'supplemented',audio:[{
+    key:'0:4.00000:12.00000',partPosition:0,startSeconds:4,endSeconds:12,status:'done',result:{durationSeconds:8,segments:[
+      {startSeconds:0,endSeconds:3,text:'预算３００美元，每月支付'},
+      {startSeconds:3,endSeconds:5,text:'每月支付'},
+      {startSeconds:5,endSeconds:8,text:'并希望明年开始'},
+    ]},
+  }],frames:[],issues:[]};
+  const text=materialRecoveryText(check,[part]);
+  assert(!text.includes('３００美元'),'saved numeric boundary context is not repeated');
+  assert.equal(text.match(/每月支付/g)?.length,2,'a complete repeated segment remains auditable');
+  assert.match(text,/与相邻转写重复，保留核对/);
+  assert.match(text,/并希望明年开始/);
+});
+
+test('rendering preserves the same phrase when separate source gaps make it non-adjacent',()=>{
+  const part=audioPart(0,0,24);part.transcription={durationSeconds:24,segments:[{startSeconds:0,endSeconds:4,text:'开场'},{startSeconds:8,endSeconds:12,text:'中间原文'}]};
+  const result={durationSeconds:4,segments:[{startSeconds:0,endSeconds:4,text:'客户仍在考虑'}]};
+  const check:MaterialAutoCheck={version:1,status:'supplemented',audio:[
+    {key:'0:4.00000:8.00000',partPosition:0,startSeconds:4,endSeconds:8,status:'done',result},
+    {key:'0:12.00000:16.00000',partPosition:0,startSeconds:12,endSeconds:16,status:'done',result},
+  ],frames:[],issues:[]};
+  assert.equal(materialRecoveryText(check,[part]).match(/客户仍在考虑/g)?.length,2);
+});
+
+test('rendering conservatively preserves changed amounts, decimal rates and units',()=>{
+  const part=audioPart();part.transcription!.segments=[{startSeconds:0,endSeconds:4,text:'金额 300'}];
+  const check:MaterialAutoCheck={version:1,status:'supplemented',audio:[{
+    key:'0:4.00000:12.00000',partPosition:0,startSeconds:4,endSeconds:12,status:'done',result:{durationSeconds:8,segments:[
+      {startSeconds:0,endSeconds:2,text:'3000 美元'},
+      {startSeconds:2,endSeconds:4,text:'利率 1.5%'},
+      {startSeconds:4,endSeconds:6,text:'利率 15%'},
+      {startSeconds:6,endSeconds:8,text:'金额 -300 美元'},
+    ]},
+  }],frames:[],issues:[]};
+  const text=materialRecoveryText(check,[part]);
+  assert.match(text,/3000 美元/);assert.match(text,/1\.5%/);assert.match(text,/15%/);assert.match(text,/-300 美元/);
+});
+
+test('a prior audio part is boundary context only when its transcript reaches the actual tail',()=>{
+  const prior=audioPart(0,0,10);prior.transcription={durationSeconds:10,segments:[{startSeconds:0,endSeconds:4,text:'预算 300 美元'}]};
+  const current=audioPart(1,10,10);current.transcription={durationSeconds:10,segments:[]};
+  const check:MaterialAutoCheck={version:1,status:'supplemented',audio:[{
+    key:'1:0.00000:5.00000',partPosition:1,startSeconds:0,endSeconds:5,status:'done',result:{durationSeconds:5,segments:[{startSeconds:0,endSeconds:5,text:'预算 300 美元，新增护理安排'}]},
+  }],frames:[],issues:[]};
+  assert.match(materialRecoveryText(check,[prior,current]),/预算 300 美元，新增护理安排/);
+});
+
 test('unresolved audio gets bounded subtitle samples, preserving uncertain speech and hashes',async()=>{
   const {input,checkpoints}=fixture();let audioCalls=0,imageCalls=0;
   const result=await recoverMaterialCoverage(input,{

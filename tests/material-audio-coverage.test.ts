@@ -11,14 +11,14 @@ test('long audible untranscribed tail is flagged with source offset, without cla
   assert.match(materialAudioTailWarning(encodeRecordingWav(pcm),{durationSeconds:20,segments:[]},0)!,/0.0–20.0s/);
 });
 
-test('silent tail, brief gap, isolated click and coarse timestamps do not imply missing speech',()=>{
+test('silent tail, isolated click and coarse timestamps do not imply missing speech, but a two-second audible answer is rechecked',()=>{
   const result={durationSeconds:20,segments:[{startSeconds:0,endSeconds:4,text:'已识别内容'}]};
   const pcm=new Int16Array(20*16000);pcm.fill(8000,0,4*16000);
   assert.equal(materialAudioTailWarning(encodeRecordingWav(pcm),result,0),undefined);
   pcm[15*16000]=32767;
   assert.equal(materialAudioTailWarning(encodeRecordingWav(pcm),result,0),undefined);
   pcm.fill(8000);
-  assert.equal(materialAudioTailWarning(encodeRecordingWav(pcm),{...result,segments:[{startSeconds:0,endSeconds:18,text:'内容'}]},0),undefined);
+  assert.match(materialAudioTailWarning(encodeRecordingWav(pcm),{...result,segments:[{startSeconds:0,endSeconds:18,text:'内容'}]},0)!,/18.0–20.0s/);
   assert.equal(materialAudioTailWarning(encodeRecordingWav(pcm),{...result,timingWarning:'整段定位'},0),undefined);
 });
 
@@ -39,13 +39,39 @@ test('audible head, middle and tail gaps are detected around sorted merged trans
   assert.deepEqual(materialAudioGaps(audio,{...result,timingWarning:'只能整段定位'}),[]);
 });
 
-test('gaps shorter than five seconds or with less than one audible second are ignored',()=>{
+test('short audible answers are rechecked while sub-second sound is ignored',()=>{
   const pcm=new Int16Array(20*16_000);
   pcm.fill(8_000,0,Math.floor(.74*16_000));
   pcm.fill(8_000,10*16_000,14*16_000);
   const audio=encodeRecordingWav(pcm);
   const result={durationSeconds:20,segments:[{startSeconds:5,endSeconds:10,text:'一'},{startSeconds:14,endSeconds:20,text:'二'}]};
-  assert.deepEqual(materialAudioGaps(audio,result),[]);
+  assert.deepEqual(materialAudioGaps(audio,result),[{startSeconds:10,endSeconds:14}]);
+});
+
+test('punctuation-only and repeated Chinese numeric segments do not hide audible omissions',()=>{
+  const audio=encodeRecordingWav(new Int16Array(30*16_000).fill(8_000));
+  assert.deepEqual(materialAudioGaps(audio,{durationSeconds:30,segments:[
+    {startSeconds:0,endSeconds:10,text:'长期护理预算 300 美元'},
+    {startSeconds:10,endSeconds:20,text:'……'},
+    {startSeconds:20,endSeconds:30,text:'计划明年开始'},
+  ]}),[{startSeconds:10,endSeconds:20}]);
+  assert.deepEqual(materialAudioGaps(audio,{durationSeconds:30,segments:[
+    {startSeconds:0,endSeconds:10,text:'长期护理预算 300 美元'},
+    {startSeconds:10,endSeconds:20,text:'长期护理预算３００美元'},
+    {startSeconds:20,endSeconds:30,text:'计划明年开始'},
+  ]}),[{startSeconds:10,endSeconds:20}]);
+});
+
+test('numeric punctuation, signs and units remain distinct coverage instead of false duplicates',()=>{
+  const audio=encodeRecordingWav(new Int16Array(60*16_000).fill(8_000));
+  assert.deepEqual(materialAudioGaps(audio,{durationSeconds:60,segments:[
+    {startSeconds:0,endSeconds:10,text:'利率 1.5%'},
+    {startSeconds:10,endSeconds:20,text:'利率 15%'},
+    {startSeconds:20,endSeconds:30,text:'金额 1,500 美元'},
+    {startSeconds:30,endSeconds:40,text:'金额 1500 美元'},
+    {startSeconds:40,endSeconds:50,text:'调整 -300 美元'},
+    {startSeconds:50,endSeconds:60,text:'调整 300 美元'},
+  ]}),[]);
 });
 
 test('audio slicing preserves exact PCM samples and rejects unsafe ranges',()=>{

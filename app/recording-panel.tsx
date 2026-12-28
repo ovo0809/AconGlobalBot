@@ -7,6 +7,8 @@ import {
   loadRecording,
   type BrowserRecordingState,
 } from '../lib/browser-recording';
+import { compareRecordingSpeakers, createRecordingSpeakerCache } from '../lib/recording-speakers';
+import { inspectInsuranceSpeech } from '../lib/insurance-speech';
 import type { RecordingDetail, RecordingSegment, RecordingSpeaker } from '../lib/recording-types';
 
 type Props={caseId:string;csrf:string;onChanged:()=>void|Promise<void>};
@@ -24,6 +26,18 @@ function safeError(cause:unknown){
   const raw=cause instanceof Error?cause.message:'操作失败，请稍后重试。';
   if(/费用|额度|上限|预算|spending|budget/i.test(raw))return '当前案例暂不能继续调用，请由顾问核对后重试。';
   return raw.slice(0,240).replace(/sk[-_][A-Za-z0-9_-]+/gi,'[已隐藏]').replace(/token=[^\s&]+/gi,'token=[已隐藏]');
+}
+
+export function TranscriptHints({text,onAccept}:{text:string;onAccept?:(value:string)=>void}){
+  const info=useMemo(()=>inspectInsuranceSpeech(text),[text]);
+  const labels=info.disputed?info.terms:[...info.terms,...info.amounts,...info.periods];
+  if(!labels.length&&!info.warnings.length)return null;
+  return <div className="speech-check">
+    <b>原话核对</b> <small>仅供核对，不计入客户事实</small>
+    {labels.length>0&&<div className="speech-labels">{labels.map(label=><span key={label}>{label}</span>)}</div>}
+    {info.warnings.map(warning=><p key={warning}>{warning}</p>)}
+    {onAccept&&info.suggestion!==text&&<button type="button" className="text-button" onClick={()=>onAccept(info.suggestion)}>合并缩写空格</button>}
+  </div>;
 }
 
 export function RecordingPanel({caseId,csrf,onChanged}:Props){
@@ -45,29 +59,58 @@ export function RecordingPanel({caseId,csrf,onChanged}:Props){
   const audioUrlRef=useRef<string|null>(null);
   const playbackRequest=useRef<AbortController|null>(null);
 
+  const [hints,setHints]=useState<Record<string,RecordingSpeaker>>({});
+  const [comparing,setComparing]=useState(false);
+  const [hintNote,setHintNote]=useState('');
+  const [pitchCache]=useState(()=>createRecordingSpeakerCache());
+  const reviewSession=detail?.session?.state==='review'?detail.session.id:null;
+  useEffect(()=>()=>pitchCache.clear(),[pitchCache,caseId,reviewSession]);
+  const speakerRequest=useRef<AbortController|null>(null);
+  const resetHints=useCallback(()=>{
+    speakerRequest.current?.abort();
+    setComparing(false);setHints({});setHintNote('');
+  },[]);
+
   const applyDetail=useCallback((next:RecordingDetail)=>{
     setDetail(next);setDuration(current=>Math.max(current,next.session?.durationSeconds??0));
     if(next.session)setControllable(true);
     if(!dirtyRef.current)setSegments(next.segments);
   },[]);
 
-  const refresh=useCallback(async()=>{
-    try{const next=await loadRecording(caseId);clientRef.current?.hydrate(next);applyDetail(next);setError(null);}
-    catch(cause){setError(safeError(cause));}
+  const refresh=useCallback(async(signal:AbortSignal)=>{
+    try{
+      const next=await loadRecording(caseId,signal);
+      if(signal.aborted)return;
+      if(next.session?.state==='queued'||next.session?.state==='transcribing'){
+        // Older chunks and any unsaved edits are not replaced by a progress response.
+        setDetail(previous=>previous&&previous.session?.id===next.session?.id?{...previous,session:next.session}:next);
+        setDuration(next.session.durationSeconds);
+      }else if(next.session)clientRef.current?.hydrate(next);
+      else applyDetail(next);
+      setError(null);
+    }catch(cause){if(!signal.aborted)setError(safeError(cause));}
   },[applyDetail,caseId]);
 
   useEffect(()=>{
-    dirtyRef.current=false;setDirty(false);setReviewed(false);setReviewPage(0);setDuration(0);setControllable(false);setNotice(null);setError(null);
+    resetHints();dirtyRef.current=false;setDirty(false);setReviewed(false);setReviewPage(0);setDuration(0);setControllable(false);setNotice(null);setError(null);
     const client=new BrowserRecordingClient({caseId,csrf,onState:setBrowserState,onDuration:setDuration,onDetail:next=>{applyDetail(next);if(next.leaseToken)setControllable(true);},onError:setError});
     clientRef.current=client;
-    void refresh();
-    return()=>{if(clientRef.current===client)clientRef.current=null;void client.dispose();playbackRequest.current?.abort();if(audioUrlRef.current)URL.revokeObjectURL(audioUrlRef.current);audioRef.current?.pause();};
-  },[applyDetail,caseId,csrf,refresh]);
+    const request=new AbortController();
+    void refresh(request.signal);
+    return()=>{request.abort();speakerRequest.current?.abort();if(clientRef.current===client)clientRef.current=null;void client.dispose();playbackRequest.current?.abort();if(audioUrlRef.current)URL.revokeObjectURL(audioUrlRef.current);audioRef.current?.pause();};
+  },[applyDetail,caseId,csrf,refresh,resetHints]);
 
   const serverState=detail?.session?.state;
   useEffect(()=>{
     if(serverState!=='queued'&&serverState!=='transcribing')return;
-    const timer=setInterval(()=>void refresh(),1_500);return()=>clearInterval(timer);
+    const request=new AbortController();
+    let timer:ReturnType<typeof setTimeout>;
+    const poll=async()=>{
+      await refresh(request.signal);
+      if(!request.signal.aborted)timer=setTimeout(poll,1_500);
+    };
+    timer=setTimeout(poll,1_500);
+    return()=>{request.abort();clearTimeout(timer);};
   },[refresh,serverState]);
 
   useEffect(()=>{
@@ -91,11 +134,14 @@ export function RecordingPanel({caseId,csrf,onChanged}:Props){
   });
   const resume=()=>run('resume',async()=>{await clientRef.current?.resume();setNotice('录音已恢复。');});
   const pause=()=>run('pause',async()=>{await clientRef.current?.pause();setNotice('麦克风已停止，已完成的分段已保存。');await onChanged();});
-  const finish=()=>run('finish',async()=>{await clientRef.current?.finish();setNotice('录音已结束，后台正在逐段转写。');await refresh();await onChanged();});
+  const finish=()=>run('finish',async()=>{await clientRef.current?.finish();setNotice('录音已结束，后台正在逐段转写。');await onChanged();});
   const retryUpload=()=>run('upload',async()=>{await clientRef.current?.retryUploads();setNotice('未上传的录音分段已保存。您可以恢复录音。');});
   const retryServer=()=>run('retry',async()=>{const next=await controlRecording(csrf,{action:'retry',caseId,sessionId:detail?.session?.id});applyDetail(next);setNotice('已重新加入转写队列。');});
 
   const updateSegment=(id:string,patch:Partial<Pick<RecordingSegment,'speaker'|'text'>>)=>{
+    // A correction to a reference invalidates all suggestions for this page.
+    if(patch.speaker&&(comparing||advisorSample?.id===id||customerSample?.id===id||
+      (hints[id]&&hints[id]!==patch.speaker)))resetHints();
     dirtyRef.current=true;setDirty(true);setReviewed(false);setSegments(values=>values.map(segment=>segment.id===id?{...segment,...patch}:segment));
   };
   const customerCount=useMemo(()=>segments.filter(segment=>segment.speaker==='customer'&&segment.text.trim()).length,[segments]);
@@ -103,14 +149,42 @@ export function RecordingPanel({caseId,csrf,onChanged}:Props){
   const reviewPages=Math.max(1,Math.ceil(segments.length/SEGMENTS_PER_PAGE));
   const visibleSegments=segments.slice(reviewPage*SEGMENTS_PER_PAGE,(reviewPage+1)*SEGMENTS_PER_PAGE);
   useEffect(()=>{if(reviewPage>=reviewPages)setReviewPage(reviewPages-1);},[reviewPage,reviewPages]);
+  const advisorSample=segments.find(s=>s.speaker==='advisor'&&s.originalText.trim());
+  const customerSample=segments.find(s=>s.speaker==='customer'&&s.originalText.trim());
+  const compareVoices=async()=>{
+    if(!detail||!advisorSample||!customerSample)return;
+    const request=new AbortController();
+    speakerRequest.current?.abort();
+    speakerRequest.current=request;
+    setComparing(true);setHints({});setHintNote('');
+    try{
+      const suggestions=await compareRecordingSpeakers(detail.chunks,visibleSegments,advisorSample,customerSample,async index=>{
+        const response=await fetch(`/api/recording?caseId=${encodeURIComponent(caseId)}&audioIndex=${index}`,{cache:'no-store',credentials:'same-origin',signal:request.signal});
+        if(!response.ok)throw new Error();
+        return new Uint8Array(await response.arrayBuffer());
+      },pitchCache);
+      if(request.signal.aborted)return;
+      setHints(suggestions);
+      const count=Object.keys(suggestions).length;
+      setHintNote(count?`本页有 ${count} 段声音相近。请回听后逐段选择说话人。`:'没有把握区分声音，请逐段回听。');
+    }catch{
+      if(!request.signal.aborted)setHintNote('目前无法对比声音，仍可回听并手动选择。');
+    }finally{if(!request.signal.aborted)setComparing(false);}
+  };
   const confirm=()=>run('confirm',async()=>{
     if(!reviewed)throw new Error('请先确认已经核对说话人和客户原话。');
     if(customerCount===0)throw new Error('请至少标记一条客户原话；顾问发言不能作为客户事实来源。');
+    resetHints();
     const next=await controlRecording(csrf,{action:'confirm',caseId,sessionId:detail?.session?.id,segments:segments.map(({id,speaker,text})=>({id,speaker,text:text.trim()}))});
     dirtyRef.current=false;setDirty(false);applyDetail(next);setNotice('客户原话已确认，报告和 PDF 已进入后台生成队列。');await onChanged();
   });
 
-  const play=async(index:number)=>{
+  const play=async(segment:RecordingSegment)=>{
+    const index=segment.chunkIndex;
+    const chunk=detail?.chunks.find(item=>item.index===index);
+    if(!chunk)return;
+    const start=Math.max(0,segment.startSeconds-chunk.offsetSeconds-.25);
+    const end=segment.endSeconds-chunk.offsetSeconds+.25;
     playbackRequest.current?.abort();
     const request=new AbortController();playbackRequest.current=request;
     setError(null);
@@ -121,7 +195,11 @@ export function RecordingPanel({caseId,csrf,onChanged}:Props){
       const blob=await response.blob();
       if(request.signal.aborted||playbackRequest.current!==request)return;
       audioUrlRef.current=URL.createObjectURL(blob);
-      const audio=new Audio(audioUrlRef.current);audioRef.current=audio;await audio.play();
+      const audio=new Audio(audioUrlRef.current);
+      audioRef.current=audio;
+      audio.currentTime=start;
+      audio.ontimeupdate=()=>{if(audio.currentTime>=end)audio.pause();};
+      await audio.play();
     }catch(cause){if(!request.signal.aborted)setError(safeError(cause));}
   };
 
@@ -155,12 +233,20 @@ export function RecordingPanel({caseId,csrf,onChanged}:Props){
     </div>}
     {serverState==='review'&&<div className="transcript-review">
       <div className="recording-review-intro"><div><h3>核对转写和说话人</h3><p>Whisper 不会可靠区分顾问和客户。只有标为“客户”的原话会进入事实提取；“待确认”和“顾问”内容不会成为客户事实。</p></div><span className="status">客户 {customerCount} 条 · 待确认 {unclearCount} 条</span></div>
-      {reviewPages>1&&<nav className="recording-pagination" aria-label="转写复核分页"><button className="button button-secondary" disabled={reviewPage===0} onClick={()=>setReviewPage(page=>page-1)}>上一页</button><span>第 {reviewPage+1} / {reviewPages} 页 · 共 {segments.length} 段</span><button className="button button-secondary" disabled={reviewPage===reviewPages-1} onClick={()=>setReviewPage(page=>page+1)}>下一页</button></nav>}
+      {segments.length>2&&<div className="speaker-compare">
+        <div><b>辅助区分两位说话人</b><p>先回听并各标记一段顾问和客户的清晰发言。浏览器会参考两人各自第一段标注的音高，只提示本页相似声音，不自动选择。</p>
+        {hintNote&&<p role="status">{hintNote}</p>}</div>
+        <button type="button" className="button button-secondary" disabled={comparing||!!busy||!advisorSample||!customerSample} onClick={()=>void compareVoices()}>{comparing?'正在对比…':'对比本页声音'}</button>
+      </div>}
+      {reviewPages>1&&<nav className="recording-pagination" aria-label="转写复核分页"><button className="button button-secondary" disabled={reviewPage===0} onClick={()=>{resetHints();setReviewPage(page=>page-1);}}>上一页</button><span>第 {reviewPage+1} / {reviewPages} 页 · 共 {segments.length} 段</span><button className="button button-secondary" disabled={reviewPage===reviewPages-1} onClick={()=>{resetHints();setReviewPage(page=>page+1);}}>下一页</button></nav>}
       <div className="recording-segments">{visibleSegments.map(segment=><article key={segment.id} className={`recording-segment speaker-${segment.speaker}`}>
-        <div className="recording-segment-meta"><span>{clock(segment.startSeconds)}–{clock(segment.endSeconds)}</span><button className="text-button" type="button" onClick={()=>void play(segment.chunkIndex)}>播放此段</button></div>
+        <div className="recording-segment-meta"><span>{clock(segment.startSeconds)}–{clock(segment.endSeconds)}</span><button className="text-button" type="button" onClick={()=>void play(segment)}>播放此段</button></div>
+        {!segment.originalText&&<p className="recording-hint">这段有声音，未转出文字。请回听后补录原话。若只有杂音或听不清，保留“待确认”并留空。</p>}
+        {segment.speaker==='unclear'&&hints[segment.id]&&<p className="speaker-advice">声音接近{speakerNames[hints[segment.id]]}，请回听确认</p>}
         <label>说话人<select value={segment.speaker} onChange={event=>updateSegment(segment.id,{speaker:event.target.value as RecordingSpeaker})}>{Object.entries(speakerNames).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
         <label>核对后的文字<textarea value={segment.text} maxLength={4000} onChange={event=>updateSegment(segment.id,{text:event.target.value})}/></label>
-        {segment.text!==segment.originalText&&<details><summary>查看原始转写</summary><p>{segment.originalText}</p></details>}
+        <TranscriptHints text={segment.text} onAccept={text=>updateSegment(segment.id,{text})}/>
+        {segment.originalText&&segment.text!==segment.originalText&&<details><summary>查看原始转写</summary><p>{segment.originalText}</p></details>}
       </article>)}</div>
       <label className="check-label recording-review-check"><input type="checkbox" checked={reviewed} onChange={event=>setReviewed(event.target.checked)}/>我已核对说话人和文字；只有客户亲自陈述的内容被标为“客户”</label>
       <div className="recording-actions"><button className="button button-primary" disabled={Boolean(busy)||!reviewed||customerCount===0} onClick={confirm}>确认客户原话并生成报告</button>{dirty&&<span className="recording-hint">修改尚未确认</span>}</div>

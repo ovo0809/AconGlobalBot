@@ -1,5 +1,87 @@
 # 工程验证记录
 
+## 2026-12-27 · 换机恢复演练
+
+Windows、Node 24.19.0。在仅导出 Git 暂存文件的新目录运行 `npm ci --prefer-offline --no-audit --no-fund`、`npm run typecheck`、`npm run lint` 和 `npm test`，449/449 通过。首次 `npm run build` 因 Next.js 16.4.3 安全提示中止，原命令重试通过。没有更改依赖版本。使用新建的隔离数据库运行 `server.ts --production`，首页与 `/api/bootstrap` 均返回 200，匿名状态有 CSRF 令牌，客户、案例和报告列表均为空。
+
+`tests/backup.test.ts` 调用实际备份和恢复脚本，复现旧脚本拒绝当前 schema 10 的问题，修复后通过。另用 `npm run backup` 创建独立快照，经 `npm run restore` 写入新文件，两个文件均通过完整性检查，逐表核对 33 张表的数据及二进制内容一致。未替换活动库，未验证异机凭据或云端恢复。模拟服务和邮件 dry-run，未调用付费 API。参见[换机恢复手册](redeploy.md)。
+
+本机 Chromium 首轮完整运行 75/77 通过。两项跨标签页隔离检查因模拟消息缺失 `eventId` 而无法渲染顾问历史。按 `Message` 类型补全测试数据，并要求两个标签页在切换前确实显示原记录。随后 `npm run test:e2e -- session-refresh.spec.ts` 9/9 通过，类型检查与 lint 复测通过。浏览器测试服务首次启动也遇到相同的框架提示，重试后运行。完整 Linux 回归结果以对应提交的 GitHub Actions 为准。
+
+## 2026-12-22 · 长会谈性能实测
+
+Windows、Node 24.19.0，临时 SQLite、合成资料、mock 模型、离线音频、邮件 dry-run 或测试捕获。基线来自修改前的本机工作区，包含当时尚未提交的功能。未请求付费服务。以下是本机观测值，不能外推到真实客户录音、云端延迟、识别准确率或整站性能。
+
+| 测量范围 | 优化前 | 优化后 | 说明 |
+| --- | ---: | ---: | --- |
+| 120 段模拟 WAV 从启动工作器到可复核 | 61,099.5 ms | 2,818.3 ms | 21.7 倍。每段 60 秒 16 kHz 静音 PCM，120 段全部按序返回，含首次等待，不含录制和上传 |
+| 3,570 行转写时的进度请求 | 10.1576 ms | 0.2192 ms | 46.3 倍。包含鉴权、读取、JSON 编解码，不含网络和渲染 |
+| 同次进度请求的 JSON 字节数 | 797,047 | 382 | 未压缩。已进入复核或失败仍返回全部记录 |
+| 重复对比同页 18 段 WAV | 10.4406 ms | 0.0294 ms | 355 倍。已预热且全部命中，磁盘读取 18 → 0，逐项断言提示相同 |
+| 确认 5,000 段客户原话 | 184.2 ms | 111.5 ms | 完整响应对照 |
+| 5,000 段首次生成报告 | 4,411.2 ms | 254.4 ms | 17.3 倍，100 份批次记录，1 个 PDF 版本 |
+| 5,000 段原样再次请求报告 | 1,178.3 ms | 60.3 ms | 19.5 倍，无新增版本 |
+| 已有 400 个提取批次，20,000 段额外陈述生成报告 | 14,324.89 ms | 549.47 ms | 26.1 倍，含 PDF，查询计划命中 interviews_case_state，压力样本不代表日常规模 |
+
+进度和声音重复对比交替执行两条路径，预热 3 轮后取 31 轮中位数。其余计时为各场景单次运行。另有 5 分钟和 30 分钟样本，当前进度响应分别为 377、380 字节。服务层默认完整接口保留，复核所需的数据不会被进度摘要覆盖。两小时队列测试和 3,570 行进度测试使用不同夹具。复核页声音比较读取同批 WAV，未重新运行听写。
+
+从项目根目录运行 `node --import tsx scripts/recording-benchmark.ts` 检查当前进度路径、兼容的完整查询和排队耗时。加 `--report` 测试确认、首次生成和重复请求。按下节生成语音夹具后运行 `node --import tsx scripts/insurance-benchmark.ts --performance`。该命令验证原 WAV 哈希并比较无缓存与重复命中的相同提示。20,000 段附加压力样本使用本机 `tmp/perf-report/bench.ts 20000`，不随仓库交付。
+
+运行 `npm run typecheck`、`npm run lint`、`npm test`（448 项通过）、`npm run build` 和 `npx playwright test recording.spec.ts voice.spec.ts grounded-report.spec.ts approval.spec.ts`（Chromium 共 11 项通过，使用 AECONN_SPEECH_FIXTURE=wav）。另以 `--repeat-each=2` 重跑会谈录音到 PDF 流程，两次均通过。首轮扩展检查发现 JSON 词表缺少 ESM 导入属性，已修正。出现过一次假麦克风计时停滞，重跑未复现，原因未确认。重复运行曾因合成案例重名使定位不唯一，已给重复用例添加独立名称。长录音计时脚本退出时曾触发已关闭的 SQLite 连接，已在关闭前停止计时器并复测。构建和浏览器运行期间未启用真实邮件。Next.js 开发服务器报告已有安全升级提醒，版本未调整。
+
+## 2026-12-22 · 同批合成语音与保险复核
+
+Windows、Node 24.19.0、PowerShell 7、System.Speech 与 Chromium。仅使用虚构对话。应用使用 mock、邮件 dry-run。未调用付费 API。保持每案例 $8、每天 $40、每月 $160。复现命令从项目根目录执行。
+
+```powershell
+./scripts/synthetic-insurance.ps1
+./scripts/insurance-dictation.ps1
+./scripts/insurance-dictation.ps1 -Reverse
+node --import tsx scripts/insurance-benchmark.ts
+$env:AECONN_SPEECH_FIXTURE='wav'
+npx playwright test recording.spec.ts voice.spec.ts -x --timeout=60000
+```
+
+- 使用系统自带普通话与英语合成声音。18 段共 69.34 秒，单声道 16 kHz，逐条校验 SHA-256。输出在本机 tmp/insurance-bench 目录。index.html 内嵌录音，scores.json 保存逐条评分。Chromium 验证 18 段均可加载音频元数据。
+- 01–14 使用 zh-TW 识别器，15–18 使用 en-US。自由听写和增加固定中英保险词表两种条件，不传参考稿。交换顺序重跑，18/18 段在两种条件下均复现。相同的字段检查器按预设目标比较。术语命中 3/8 → 3/8，单一明确美元金额 4/9 → 5/9，单一频率 5/8 → 5/8。07 恢复金额但未恢复季缴，09 仍误听为五百万。未发现证据支持整体识别率提高。
+- 独立输入手写模拟转录进行界面与字段检查，术语 8/8，金额 9/9，频率 8/8。多金额更正、未知周期、顾问举例等另有测试。该列只说明文字辅助能力。Windows 听写和 OpenAI 文件转写仅共用同一词表，识别引擎不同。
+- 音高比对直接读取 WAV，以 01、02 为人工参照，另 16 段正确 14、待确认 2、错误 0。开发期间参考这批数据调整过计算方法。中文和英文使用不同的合成声音，未验证相似嗓音下的泛化，不做连续录音自动分人。
+- Chromium 9/9 通过。录音复核用 5 段实际合成 WAV 和独立模拟文字，另回放 09 的真实离线错误。确认角色未自动更改、否定金额不展示为确定数字、缩写可核对、390 px 无横向溢出。全量测试 444/444，类型检查、ESLint、构建通过。真实 Whisper、目标手机与业务效果尚未验收。
+
+## 2026-12-22 · 转录完整性验证
+
+Windows、Node 24.19.0、Chromium，使用临时 SQLite、假麦克风、合成 PCM 和本地假上游。LLM、实时语音、会谈均为 mock，邮件 dry-run。测试内的云端协议通过本地拦截模拟，未向外传输音频。
+
+- 新用例先在原实现复现。实时 405 个 128 样本输入块，旧结果 24,320 / 25,920 个输出样本，修复后 25,920 / 25,920。会谈 16 kHz 输入 1,250 个 128 样本块，计时回调从 1,250 次降到 10 次。会谈时长仍为 10 秒。分别见 `tests/voice-browser.test.ts` 和 `tests/recording-browser.test.ts`。
+- `tests/recordings.test.ts` 的新空档用例先验证原实现只有两行，改后多出一行空白待确认，假上游调用仍为一次。全套首次执行时，前一个重启恢复用例留下排队任务导致新用例确认时返回 409。恢复用例现已验证到进入复核，随后全量通过。
+- `npm run typecheck`、`npm run lint`、`npm test`（432/432）、`npm run build` 通过。次轮浏览器复测前已修正“说话人”定位同时匹配下拉框与确认框的问题。
+- `npx playwright test recording.spec.ts voice.spec.ts materials.spec.ts material-seek.spec.ts -x --timeout=60000` 通过 20/20。会谈正常流程使用假麦克风，另用构造的复核接口响应验证空档定位和回听。窄屏截图保存在本地 `tmp/recording-validation/gap-mobile.png`。
+- 真实效果仍需使用同一批获准的音频和双人核对稿，分别记录字错率、金额／币种／周期正确率、尾句漏失、重复句、转录延迟及成本。模拟指标不折算为云端识别提升倍数。
+
+## 2026-12-22 · 审批交接和引用复测
+
+`npm test` 419 项通过。Playwright 全套 75 项通过，含双账号审批、客户模式权限和模拟语音。浏览器用例 `tests/e2e/approval.spec.ts` 将两份独立会话送入真实服务函数及临时 SQLite，捕获邮件服务 HTTP 请求，并把邮件里的测试域名映射回本机。对比下载的 PDF 与附件二进制，模拟拒收、单独补发及旧版只读。切勿据此宣称真实邮箱投递成功。
+
+`tests/review-flow.test.ts` 与 `tests/service.test.ts` 覆盖非核验邮箱阻断、版本校验、回滚、防重和决定记录。`tests/extraction-recovery.test.ts` 通过假上游验证截断恢复与连续失败。日常演练用模拟模式、合成客户、真实 Google 只读授权。Drive 复核内容与名称只在有原资料权限的审核视图核对。日常库报告保持草稿，审批截图使用同版报告的隔离副本。
+
+验收正式邮件前，核对 README 配置，使用已核验的专用收件箱和合成报告。确认主题、单个收件人、PDF 字节、登录跳转、拒收后补发和站内决定。服务商受理需另查投递事件和收件箱。未知结果先核对服务商记录，不能盲目重发。Next.js 构建提示版本安全风险，本轮不升级或公网部署。
+
+
+## 2026-12-22 · 研究摘录复核入口
+
+Windows 与 Node 24，隔离副本运行 npm run typecheck、npm run lint、npm run build 均通过。npm test 405 项通过，其中 tests/drive-research.test.ts 用合成来源验证只有核对正文、元数据与明确确认后才允许引用。npm run test:e2e -- anning.spec.ts google-drive.spec.ts 通过 7 项，Google 上游或文件为替身。
+
+业务库通过本机已分配案例的复核接口送入两份真实摘录，未代为批准。用历史合成访谈第 3、6 轮问题检查待复核隔离，Drive 命中均为零。独立连接器只核对来源及选定片段。Demo 自身授权待恢复，未实测真实资料批准后的问答和 PDF。无付费模型、手机语音或实际邮件验证。
+
+## 2026-12-22 · 安宁长期护理模拟复测
+
+本机 Windows、Node 24.19、Chromium，基线 main b92c36a 加工作区修复。隔离副本、合成资料和临时 SQLite，关闭远端知识，用模拟访谈、模拟分析和 dry-run。未调用付费 API，未发送邮件，费用上限维持每案例 8 美元、每天 40 美元、每月 160 美元。
+
+- 安宁原六轮逐字重放，原始 PDF 哈希一致。可追溯字段从 9 项增加至 17 项，都是待核验的客户自述。本人月收入 5,200 美元，准备预算每月 300 美元，房贷余额 18 万、应急储备 4 万和可支配资产 6 万美元分别保留。补充原话保留配偶收入、资金排除项、保障细节和未决定购买的意愿。
+- 复测入口为 `npm run test:e2e -- anning.spec.ts`。无复核资料组走本地 Next 服务。批准及撤回组通过 Playwright 路由调用应用服务，在独立测试库执行导入、审批、检索、访谈、报告与 PDF 生成，Google 文件内容和版本元数据为合成替身。三组第 3、6 轮均先答询价，批准组各引用一次同一份资料，版本摘要 006856448134，第 1 行。撤回组与无资料组回复逐字一致。已检查 PDF 中文、引用、页脚和分页。
+- `npm run typecheck`、`npm run lint`、`npm run build` 通过。`npm test` 404 项通过。浏览器早期运行发现人寿目标和来源提示回归，修复后通过。一次测试服务启动失败后重跑，最后的 `npm run test:e2e` 为 73 通过、1 超时（管理员双击结算）。单独运行 `npm run test:e2e -- reconciliation.spec.ts --output=tmp/retry-reconciliation` 7/7 通过。未修改费用逻辑，未判定超时原因。Next.js 16.4.3 启动时提示安全更新，本次未升级。
+- 本机业务库 Drive 记录为 0。未验证真实 Google 授权、真实公司资料命中、云端模型、连续语音、目标手机或 Charles 业务验收。模拟回答只覆盖有限的询价项目。
+
 ## 2026-12-18 · 隔离发布复测
 
 本机 Windows，Node 24.19.0，npm 11.17.0，Playwright Chromium。以 `2c721795` 加这次工作区变更创建隔离副本，使用本机已有依赖和临时 SQLite。未复制 .env.local、业务库或 Drive 文件。默认 mock、dry_run、远端知识关闭，Drive 通过测试替身提供元数据和正文。没有发送邮件或请求付费模型。

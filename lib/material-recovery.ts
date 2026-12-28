@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { UsageBudgetError } from './ai-usage';
 import { extractMaterialImage } from './material-extractor';
-import { materialAudioGaps, materialGapFrameTimes, planMaterialAudioRepairs, sliceMaterialAudio } from './material-audio-coverage';
+import { materialAudioGaps, materialGapFrameTimes, materialTranscriptRanges, planMaterialAudioRepairs, sliceMaterialAudio } from './material-audio-coverage';
 import { transcribeRecordingChunk, type RecordingTranscriptionResult } from './recording-transcription';
 import { extractMaterialVideoFrames } from './material-video-frames';
 import type { MaterialAutoCheck, MaterialCheckIssue, MaterialProvider } from './material-types';
@@ -80,7 +80,7 @@ export async function recoverMaterialCoverage(input:RecoveryInput,dependencies:D
   for(const part of input.audio){
     const recovered=current.audio.filter(attempt=>attempt.partPosition===part.position&&attempt.status==='done'&&attempt.result&&!attempt.result.timingWarning).flatMap(attempt=>attempt.result!.segments.map(segment=>({...segment,startSeconds:attempt.startSeconds+segment.startSeconds,endSeconds:attempt.startSeconds+segment.endSeconds})));
     if(!part.transcription||part.transcription.timingWarning){
-      for(const gap of uncoveredRanges(part.endSeconds-part.startSeconds,recovered))unresolved.push({startSeconds:part.startSeconds+gap.startSeconds,endSeconds:part.startSeconds+gap.endSeconds,message:part.transcription?'原转写只有整段时间；未覆盖区间仍需核对。':'旧资料缺少可核对的逐句时间；未覆盖区间仍需核对。'});
+      for(const gap of uncoveredRanges(part.endSeconds-part.startSeconds,materialTranscriptRanges(recovered,part.endSeconds-part.startSeconds)))unresolved.push({startSeconds:part.startSeconds+gap.startSeconds,endSeconds:part.startSeconds+gap.endSeconds,message:part.transcription?'原转写只有整段时间；未覆盖区间仍需核对。':'旧资料缺少可核对的逐句时间；未覆盖区间仍需核对。'});
       if(!part.transcription&&!unresolved.some(issue=>issue.startSeconds>=part.startSeconds&&issue.endSeconds<=part.endSeconds&&issue.message.startsWith('旧资料缺少')))unresolved.push({startSeconds:part.startSeconds,endSeconds:part.endSeconds,message:'旧资料缺少首轮逐句时间元数据；自动补转写单独保留，仍须对照原视频。'});
       for(const attempt of current.audio.filter(attempt=>attempt.partPosition===part.position&&attempt.result?.timingWarning))unresolved.push({startSeconds:part.startSeconds+attempt.startSeconds,endSeconds:part.startSeconds+attempt.endSeconds,message:'补转写文字已保留，但逐句时间无法确认。'});
       continue;
@@ -117,12 +117,68 @@ export async function recoverMaterialCoverage(input:RecoveryInput,dependencies:D
   return current;
 }
 
+const MAX_BOUNDARY_MATCH=256;
+
+function normalizedTextWithEnds(text:string){
+  const characters:string[]=[],ends:number[]=[];let offset=0;
+  for(const source of text){
+    const end=offset+source.length;
+    for(const character of source.normalize('NFKC').toLocaleLowerCase())if(!/^\s$/u.test(character)){characters.push(character);for(let unit=0;unit<character.length;unit++)ends.push(end);}
+    offset=end;
+  }
+  return {text:characters.join(''),ends};
+}
+
+function withoutRepeatedBoundary(previous:string|undefined,current:string):{text:string;repeated:boolean}{
+  const trimmed=current.trim();if(!previous||!trimmed)return {text:trimmed,repeated:false};
+  const before=normalizedTextWithEnds(previous),after=normalizedTextWithEnds(trimmed);let overlap=0;
+  const exact=before.text.length<=MAX_BOUNDARY_MATCH&&before.text===after.text&&/[\p{L}\p{N}]/u.test(after.text);
+  if(exact)return {text:trimmed,repeated:true};
+  for(let size=Math.min(MAX_BOUNDARY_MATCH,before.text.length,after.text.length);size>0;size--)if(before.text.slice(-size)===after.text.slice(0,size)){overlap=size;break;}
+  const matched=after.text.slice(0,overlap),numeric=overlap>=3&&/\p{N}/u.test(matched);
+  if((overlap<4&&!numeric)||!/[\p{L}\p{N}]/u.test(matched))return {text:trimmed,repeated:false};
+  if(overlap===MAX_BOUNDARY_MATCH&&(before.text.length>overlap||after.text.length>overlap))return {text:trimmed,repeated:false};
+  const beforeStart=before.text.length-overlap,preceding=before.text[beforeStart-1],following=after.text[overlap];
+  if((/\p{N}/u.test(matched[0])&&preceding!==undefined&&/[\p{N}+\-−.,:/]/u.test(preceding))||(/\p{N}/u.test(matched.at(-1)!)&&following!==undefined&&/\p{N}/u.test(following)))return {text:trimmed,repeated:false};
+  if(overlap===after.text.length)return {text:trimmed,repeated:true};
+  // A partial overlap ending at a number cannot prove that its decimal,
+  // percentage, sign, date suffix or unit is unchanged.
+  if(/\p{N}/u.test(matched)&&/\p{N}$/u.test(matched))return {text:trimmed,repeated:false};
+  return {text:trimmed.slice(after.ends[overlap-1]).replace(/^[\s，,。；;：:、.!！？?]+/u,'').trim(),repeated:false};
+}
+
+function resultTextEndingAt(attempt:MaterialAutoCheck['audio'][number],targetSeconds:number):string|undefined{
+  return attempt.result?.segments.filter(segment=>Math.abs(attempt.startSeconds+segment.endSeconds-targetSeconds)<=.1).sort((a,b)=>b.endSeconds-a.endSeconds)[0]?.text;
+}
+
+function adjacentText(check:MaterialAutoCheck,audio:MaterialRecoveryAudio[],part:MaterialRecoveryAudio,attempt:MaterialAutoCheck['audio'][number]):string|undefined{
+  const priorAttempt=check.audio.filter(candidate=>candidate!==attempt&&candidate.partPosition===part.position&&candidate.status==='done'&&candidate.result?.segments.length&&Math.abs(candidate.endSeconds-attempt.startSeconds)<=.1&&resultTextEndingAt(candidate,attempt.startSeconds))
+    .sort((a,b)=>b.endSeconds-a.endSeconds)[0];
+  if(priorAttempt)return resultTextEndingAt(priorAttempt,attempt.startSeconds);
+  const priorOriginal=part.transcription?.segments.filter(segment=>Math.abs(segment.endSeconds-attempt.startSeconds)<=.1).sort((a,b)=>b.endSeconds-a.endSeconds)[0];
+  if(priorOriginal)return priorOriginal.text;
+  if(attempt.startSeconds>.1)return;
+  const previousPart=audio.filter(candidate=>Math.abs(candidate.endSeconds-part.startSeconds)<=.1).sort((a,b)=>b.endSeconds-a.endSeconds)[0];
+  if(!previousPart)return;
+  const previousDuration=previousPart.endSeconds-previousPart.startSeconds;
+  const recovered=check.audio.filter(candidate=>candidate.partPosition===previousPart.position&&candidate.status==='done'&&candidate.result?.segments.length&&Math.abs(candidate.endSeconds-previousDuration)<=.1&&resultTextEndingAt(candidate,previousDuration)).sort((a,b)=>b.endSeconds-a.endSeconds)[0];
+  const original=previousPart.transcription?.segments.filter(segment=>Math.abs(segment.endSeconds-previousDuration)<=.1).sort((a,b)=>b.endSeconds-a.endSeconds)[0];
+  return recovered?resultTextEndingAt(recovered,previousDuration):original?.text;
+}
+
 export function materialRecoveryText(check:MaterialAutoCheck,audio:MaterialRecoveryAudio[]):string{
   const sections:string[]=[];
   for(const attempt of check.audio){
     if(attempt.status!=='done'||!attempt.result?.segments.length)continue;
     const part=audio.find(item=>item.position===attempt.partPosition);if(!part)continue;
-    const lines=attempt.result.segments.map(segment=>`[${interval(part.startSeconds+attempt.startSeconds+segment.startSeconds,part.startSeconds+attempt.startSeconds+segment.endSeconds)}] ${segment.text}`);
+    const lines:string[]=[];let previous=adjacentText(check,audio,part,attempt);let previousEnd=0;
+    for(const segment of attempt.result.segments){
+      if(segment.startSeconds-previousEnd>.1)previous=undefined;
+      const boundary=withoutRepeatedBoundary(previous,segment.text);
+      if(boundary.text)lines.push(`[${interval(part.startSeconds+attempt.startSeconds+segment.startSeconds,part.startSeconds+attempt.startSeconds+segment.endSeconds)}] ${boundary.repeated?'【与相邻转写重复，保留核对】 ':''}${boundary.text}`);
+      previous=segment.text;previousEnd=segment.endSeconds;
+    }
+    if(!lines.length)continue;
     sections.push(`### 自动补转写 ${interval(part.startSeconds+attempt.startSeconds,part.startSeconds+attempt.endSeconds)}\n${attempt.result.timingWarning?`【${attempt.result.timingWarning}】\n`:''}${lines.join('\n')}`);
   }
   for(const attempt of check.frames)if(attempt.status==='done'&&attempt.text)sections.push(`### 自动补画面约 ${attempt.timeSeconds.toFixed(1)}s（画面文字，非语音原文）\n${attempt.text}`);

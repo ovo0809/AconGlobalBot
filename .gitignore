@@ -11,5 +11,14 @@ output/
 tmp/
 *.log
 *.dpapi
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.pem
+*.pfx
+*.key
 client_secret*.json
 .DS_Store

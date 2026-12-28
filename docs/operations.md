@@ -1,5 +1,7 @@
 # 数据、迁移与受控 HTTPS
 
+新机器按 [换机恢复手册](redeploy.md) 从仓库重建，再接入经过校验的独立备份。
+
 ## 数据布局与一致性备份
 
 代码、规则、合成场景保存在 Git；环境配置在未跟踪的 `.env.local`；SQLite 默认 `data/aeconn.sqlite`。PDF 存在 SQLite BLOB 中，与报告版本一起备份。SQLite 使用 WAL、外键与幂等唯一约束；首次访问按代码中的当前 schema 自动迁移／建库，不要凭本文猜测固定版本号。

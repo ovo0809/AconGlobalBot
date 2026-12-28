@@ -194,11 +194,14 @@ test('real isolated materials API allows Charles but hides the library from advi
   const submittedCaseId=await page.evaluate(async()=>{
     const boot=await fetch('/api/bootstrap',{cache:'no-store'}).then(response=>response.json()) as {csrf:string;cases:Array<{id:string}>};
     const caseId=boot.cases.find(record=>record.id==='case-6')?.id??boot.cases[0]?.id;if(!caseId)throw new Error('缺少顾问测试案例');
-    for(const action of ['generateReport','submitReview']){const response=await fetch('/api/action',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':boot.csrf},body:JSON.stringify({action,caseId})});if(!response.ok)throw new Error((await response.json()).error);}
+    const generated=await fetch('/api/action',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':boot.csrf},body:JSON.stringify({action:'generateReport',caseId})});if(!generated.ok)throw new Error((await generated.json()).error);
+    const current=await fetch(`/api/bootstrap?caseId=${encodeURIComponent(caseId)}`).then(response=>response.json());
+    const report=current.reports.find((item:{version:number})=>item.version===current.activeCase.reportVersion);if(!report)throw new Error('缺少待送审报告');
+    const submitted=await fetch('/api/action',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':boot.csrf},body:JSON.stringify({action:'submitReview',caseId,version:report.version,snapshotId:report.snapshotId})});if(!submitted.ok)throw new Error((await submitted.json()).error);
     return caseId;
   });
   await page.getByRole('button',{name:'退出'}).click();await page.getByLabel('工作邮箱').fill('charles@aeconn.example');await page.getByLabel('密码').fill('AeconnDemo!2026');await page.getByRole('button',{name:'登录工作台'}).click();
-  await expect(page.getByRole('heading',{name:/待我复核/})).toBeVisible();await page.getByRole('button',{name:'资料库'}).click();
+  await expect(page.getByRole('heading',{name:/等我批准/})).toBeVisible();await page.getByRole('button',{name:'资料库'}).click();
   await page.getByLabel('关联复核案例').selectOption(submittedCaseId);await expect(page.getByLabel('关联复核案例')).toHaveValue(submittedCaseId);
   await page.getByLabel('资料名称').fill('真实路由合成海报');await page.getByLabel('来源说明').fill('Playwright 生成的隔离合成图片');
   await page.getByLabel('图片或视频').evaluate(async(input:HTMLInputElement)=>{const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;const context=canvas.getContext('2d')!;context.fillStyle='#203b34';context.fillRect(0,0,320,180);context.fillStyle='#f3ead7';context.font='24px sans-serif';context.fillText('Synthetic Aeconn material',20,90);const blob=await new Promise<Blob>((resolve,reject)=>canvas.toBlob(value=>value?resolve(value):reject(new Error('fixture image failed')),'image/png'));const transfer=new DataTransfer();transfer.items.add(new File([blob],'synthetic-material.png',{type:'image/png'}));input.files=transfer.files;input.dispatchEvent(new Event('change',{bubbles:true}));});

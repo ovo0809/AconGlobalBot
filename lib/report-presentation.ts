@@ -8,6 +8,7 @@ export function presentReport(report: ReportContent) {
   const ids = [...new Set([
     ...report.facts.flatMap(fact => fact.sourceMessageIds),
     ...report.analyses.flatMap(item => item.evidenceRefs),
+    ...(report.sourceReferences??[]).map(message=>message.id),
   ])];
   const references = ids.map((id, index) => ({ id, label: `来源 ${index + 1}` }));
   // New snapshots already contain the same readable body used by PDF and email.

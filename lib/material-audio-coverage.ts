@@ -1,14 +1,12 @@
+import { audibleGaps } from './audio-gaps';
 import { encodeRecordingWav, validateRecordingWav } from './recording-audio';
 import { RECORDING_SAMPLE_RATE } from './recording-types';
 import type { RecordingTranscriptionResult } from './recording-transcription';
 
 export interface MaterialAudioGap {startSeconds:number;endSeconds:number}
 
-const MIN_GAP_SECONDS=5;
-const MIN_AUDIBLE_SECONDS=1;
 const REPAIR_SECONDS=12;
-const RMS_THRESHOLD=.01;
-const RMS_WINDOW_SAMPLES=RECORDING_SAMPLE_RATE/4;
+const MAX_DUPLICATE_KEY_LENGTH=512;
 
 function normalizedGaps(gaps:MaterialAudioGap[]):MaterialAudioGap[]{
   const sorted=gaps.map(gap=>{
@@ -24,36 +22,41 @@ function normalizedGaps(gaps:MaterialAudioGap[]):MaterialAudioGap[]{
   return merged;
 }
 
-function audibleSamples(audio:Uint8Array,startSeconds:number,endSeconds:number):number {
-  const view=new DataView(audio.buffer,audio.byteOffset,audio.byteLength);
-  const startSample=Math.ceil(startSeconds*RECORDING_SAMPLE_RATE),endSample=Math.floor(endSeconds*RECORDING_SAMPLE_RATE);
-  let audible=0;
-  for(let start=startSample;start<endSample;start+=RMS_WINDOW_SAMPLES){
-    const end=Math.min(start+RMS_WINDOW_SAMPLES,endSample);let energy=0;
-    for(let index=start;index<end;index++){const sample=view.getInt16(44+index*2,true)/32768;energy+=sample*sample;}
-    if(Math.sqrt(energy/(end-start))>=RMS_THRESHOLD)audible+=end-start;
+function transcriptKey(text:string):string{
+  const normalized=Array.from(text.normalize('NFKC').toLocaleLowerCase()).filter(character=>!/^\s$/u.test(character)).join('');
+  return /[\p{L}\p{N}]/u.test(normalized)?normalized:'';
+}
+
+function suspiciousDuplicate(current:string,previous:string|undefined):boolean{
+  if(!previous||current.length>MAX_DUPLICATE_KEY_LENGTH||current.length!==previous.length||current!==previous)return false;
+  return current.length>=4||(current.length>=3&&/\p{N}/u.test(current));
+}
+
+/**
+ * Only meaningful, non-repeated sentence ranges count as reliable coverage.
+ * A rejected range is merely rechecked within the existing retry cap; it is
+ * never silently deleted from the saved provider response.
+ */
+export function materialTranscriptRanges(segments:RecordingTranscriptionResult['segments'],durationSeconds:number):MaterialAudioGap[]{
+  const sorted=segments.filter(segment=>Number.isFinite(segment.startSeconds)&&Number.isFinite(segment.endSeconds)&&segment.startSeconds>=0&&segment.endSeconds>segment.startSeconds&&segment.startSeconds<durationSeconds)
+    .sort((a,b)=>a.startSeconds-b.startSeconds||a.endSeconds-b.endSeconds);
+  const ranges:MaterialAudioGap[]=[];let previousKey:string|undefined;let previousEnd=-Infinity;
+  for(const segment of sorted){
+    const key=transcriptKey(segment.text);
+    if(!key)continue;
+    const duplicate=suspiciousDuplicate(key,previousKey)&&segment.startSeconds>=previousEnd-.05;
+    if(!duplicate)ranges.push({startSeconds:segment.startSeconds,endSeconds:Math.min(segment.endSeconds,durationSeconds)});
+    previousKey=key;previousEnd=segment.endSeconds;
   }
-  return audible;
+  return ranges;
 }
 
 /** Energy only identifies intervals that deserve another check; it is not speech detection. */
 export function materialAudioGaps(audio:Uint8Array,result:RecordingTranscriptionResult):MaterialAudioGap[]{
   if(result.timingWarning)return []; // Whole-chunk timing cannot prove sentence coverage.
   const {durationSeconds}=validateRecordingWav(audio);
-  const coverage=result.segments.flatMap(segment=>{
-    if(!Number.isFinite(segment.startSeconds)||!Number.isFinite(segment.endSeconds)||segment.startSeconds<0||segment.endSeconds<=segment.startSeconds||segment.startSeconds>=durationSeconds)return [];
-    return [{startSeconds:segment.startSeconds,endSeconds:Math.min(segment.endSeconds,durationSeconds)}];
-  }).sort((a,b)=>a.startSeconds-b.startSeconds||a.endSeconds-b.endSeconds);
-  const merged:MaterialAudioGap[]=[];
-  for(const range of coverage){
-    const previous=merged.at(-1);
-    if(previous&&range.startSeconds<=previous.endSeconds)previous.endSeconds=Math.max(previous.endSeconds,range.endSeconds);
-    else merged.push({...range});
-  }
-  const missing:MaterialAudioGap[]=[];let cursor=0;
-  for(const range of merged){if(range.startSeconds>cursor)missing.push({startSeconds:cursor,endSeconds:range.startSeconds});cursor=Math.max(cursor,range.endSeconds);}
-  if(cursor<durationSeconds)missing.push({startSeconds:cursor,endSeconds:durationSeconds});
-  return missing.filter(gap=>gap.endSeconds-gap.startSeconds>=MIN_GAP_SECONDS&&audibleSamples(audio,gap.startSeconds,gap.endSeconds)>=MIN_AUDIBLE_SECONDS*RECORDING_SAMPLE_RATE);
+  const coverage=materialTranscriptRanges(result.segments,durationSeconds);
+  return audibleGaps(audio,coverage);
 }
 
 /** Backward-compatible tail warning used by the material review UI. */

@@ -134,10 +134,17 @@ function send(socket: WebSocket, value: object) {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value));
 }
 
-function mergeTranscript(current:string,next:string){
+function mergeTranscript(current:string,next:string,cumulative=false){
   if(!current)return next;
-  if(next.startsWith(current))return next;
-  if(current.endsWith(next))return current;
+  // Gemini may send the full transcript-so-far instead of a delta. Preserve that
+  // authoritative cumulative form even when it is long or contains amounts.
+  if(cumulative&&next.startsWith(current))return next;
+  const overlap=Math.min(32,current.length,next.length);
+  for(let length=overlap;length>=2;length--){
+    const candidate=next.slice(0,length);
+    if(/[\p{N}零〇一二三四五六七八九十百千万亿两]/u.test(candidate)||[...candidate].filter(char=>/\p{L}/u.test(char)).length<2)continue;
+    if(current.endsWith(candidate))return current+next.slice(length);
+  }
   return current+next;
 }
 
@@ -289,7 +296,10 @@ function closeBoth(active: ActiveVoice, code = 1000, reason = 'ended', timedOut 
         completeUsage(active.openAIUsageId,fullyAccounted?'settled':'unknown');
       }catch{/* the relay still has to close; durable completion can be recovered */}
     }
-    if(active.provider==='openai')await flushOpenAICompletedOutputs(active,true).catch(()=>undefined);
+    if(active.provider==='openai'){
+      await flushOpenAIIncompleteTranscripts(active).catch(()=>undefined);
+      await flushOpenAICompletedOutputs(active,true).catch(()=>undefined);
+    }
     await Promise.allSettled([...active.pendingPersists]);
     await callStatus(active,'ended').catch(()=>undefined);
     finishActive(active, timedOut);
@@ -362,10 +372,10 @@ async function handleUpstream(active: ActiveVoice, source: WebSocket, raw: WebSo
     send(active.browser, { type: 'transcript', role: 'user', text: active.inputInterimText, final: false });
   }
   const input = content.inputTranscription as { text?: unknown } | undefined;
-  if (typeof input?.text === 'string') active.inputText=mergeTranscript(active.inputText,input.text);
+  if (typeof input?.text === 'string') active.inputText=mergeTranscript(active.inputText,input.text,true);
   const output = content.outputTranscription as { text?: unknown } | undefined;
   if (typeof output?.text === 'string') {
-    active.outputText = mergeTranscript(active.outputText,output.text);
+    active.outputText = mergeTranscript(active.outputText,output.text,true);
     send(active.browser, { type: 'transcript', role: 'assistant', text: active.outputText, final: false });
   }
   const modelTurn = content.modelTurn as { parts?: unknown } | undefined;
@@ -678,6 +688,17 @@ async function flushOpenAICompletedOutputs(active:ActiveVoice,force=false){
   }
 }
 
+async function flushOpenAIIncompleteTranscripts(active:ActiveVoice){
+  for(const [itemId,text] of active.openAIInputText){
+    await persistTranscript(active,'user',text,false,false,itemId,openAITurnId(active,itemId));
+    active.openAIInputText.delete(itemId);
+  }
+  for(const [itemId,text] of active.openAIOutputText){
+    await persistTranscript(active,'assistant',text,false,true,itemId,active.openAIOutputTurnIds.get(itemId)||openAITurnId(active,itemId));
+    active.openAIOutputText.delete(itemId);
+  }
+}
+
 async function handleOpenAIUpstream(active:ActiveVoice,source:WebSocket,raw:WebSocket.RawData){
   if(source!==active.upstream||active.closePromise||sessions.get(active.sessionId)!==active||(!active.hooks.isActive(active.sessionId)&&!active.closing))return;
   let event:Record<string,unknown>;
@@ -763,9 +784,12 @@ async function handleOpenAIUpstream(active:ActiveVoice,source:WebSocket,raw:WebS
   }
   if(type==='conversation.item.input_audio_transcription.completed'){
     if(typeof event.item_id!=='string')return;
-    const text=typeof event.transcript==='string'?event.transcript:active.openAIInputText.get(event.item_id)||'';
+    const transcript=typeof event.transcript==='string'?event.transcript:null;
+    const final=Boolean(transcript?.trim());
+    const text=final?transcript!:active.openAIInputText.get(event.item_id)||'';
     active.openAIInputText.delete(event.item_id);active.openAIPendingInputIds.delete(event.item_id);active.openAIUncommittedInputIds.delete(event.item_id);
-    await persistTranscript(active,'user',text,true,false,event.item_id,openAITurnId(active,event.item_id));
+    await persistTranscript(active,'user',text,final,false,event.item_id,openAITurnId(active,event.item_id));
+    if(!final)await active.hooks.status(active.sessionId,'transcript_incomplete');
     try{
       if(!active.openAIUsageId||event.usage===undefined)throw new Error('missing transcription usage');
       const inserted=recordUsage(active.openAIUsageId,`transcription:${event.item_id}`,'transcription',event.usage,event.item_id);
@@ -831,7 +855,7 @@ async function handleOpenAIUpstream(active:ActiveVoice,source:WebSocket,raw:WebS
   if(type==='response.output_audio_transcript.done'){
     if(typeof event.item_id!=='string')return;
     trackOpenAIOutput(active,event.item_id,event.response_id);
-    const text=typeof event.transcript==='string'?event.transcript:active.openAIOutputText.get(event.item_id)||'';
+    const text=typeof event.transcript==='string'&&event.transcript.trim()?event.transcript:active.openAIOutputText.get(event.item_id)||'';
     active.openAIOutputText.delete(event.item_id);
     active.openAICompletedOutputs.set(event.item_id,text);
     await flushOpenAICompletedOutputs(active);return;

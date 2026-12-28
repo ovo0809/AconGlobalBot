@@ -28,6 +28,10 @@ export class ProviderExtractionValidationError extends Error {
   constructor(readonly category:ExtractionValidationCategory){super('提取结果重复未通过严格安全校验。');this.name='ProviderExtractionValidationError';}
 }
 
+class ProviderOutputShapeError extends Error {
+  constructor() { super('Model returned malformed structured output.'); this.name='ProviderOutputShapeError'; }
+}
+
 /** Providers propose facts and analyses; permissions, state and approval stay in the service. */
 export interface LLMProvider {
   analyze(input:ProviderAnalysisInput):Promise<ProviderAnalysisResult>;
@@ -108,6 +112,10 @@ function extractInteractionText(value: unknown): string {
   }
   if (!texts.length) throw new Error('Gemini response did not contain text output.');
   return texts.join('');
+}
+
+function parseStructuredOutput(text:string):unknown {
+  try{return JSON.parse(text)}catch{throw new ProviderOutputShapeError()}
 }
 
 export function validateProviderAnalyses(value: unknown, input: ProviderAnalysisInput): AnalysisItem[] {
@@ -234,7 +242,7 @@ async function structuredRequest(config:CloudModelConfig,prompt:string,schema:un
       if(output?.some(item=>item.type==='refusal')) throw new Error('OpenAI declined the request.');
       const text=output?.filter(item=>item.type==='output_text').map(item=>item.text??'').join('');
       if(!text) throw new Error('OpenAI response did not contain structured text.');
-      return JSON.parse(text);
+      return parseStructuredOutput(text);
     }
     const response = await fetch('https://generativelanguage.googleapis.com/v1/interactions', {
       method: 'POST',
@@ -249,7 +257,7 @@ async function structuredRequest(config:CloudModelConfig,prompt:string,schema:un
     });
     if (!response.ok) throw new Error(`Gemini analysis failed with HTTP ${response.status}.`);
     const interaction: unknown = await response.json();
-    return JSON.parse(extractInteractionText(interaction));
+    return parseStructuredOutput(extractInteractionText(interaction));
   } finally {
     clearTimeout(timeout);
   }
@@ -285,7 +293,21 @@ export async function interviewWithProvider(input:InterviewInput,finalize=false)
   const extractionInput=finalize?{...input,knowledge:undefined}:input;
   const prompt=`${interviewSystemPrompt(extractionInput)}\n\n${purpose}\nFor each numeric fact, cite a final customer message where the same semantic sentence or clause names that fact and contains exactly one plain Arabic numeric value. Money value, currency, and period must all occur in that same clause; never combine units across clauses or attach income, expenses, debt, assets, reserve, or budget numbers to a different key. The only shared-period exception is an explicit same-sentence trailing statement that all independently named amounts are current balances; do not propagate generic, mixed month/year, or cross-sentence qualifiers. A message may support several facts when each has its own unambiguous clause. If the same field has multiple different values without an explicit conflict or later clarification, do not choose one. Do not convert Chinese number words or magnitude abbreviations. Copy string values verbatim, including the original simplified/traditional characters; do not paraphrase. unknown/declined require an explicit statement in the clause for that same field; a different field being unknown or declined is not evidence, and a narrower unknown must not erase a known broader fact. If a strict validation fails, do not guess or add facts.`;
   const requestName=finalize?'aeconn_extraction':'aeconn_interview';
-  const parsed=await structuredRequest(config,prompt,INTERVIEW_SCHEMA,requestName,input.usageContext);
+  let parsed:unknown;
+  try{parsed=await structuredRequest(config,prompt,INTERVIEW_SCHEMA,requestName,input.usageContext)}
+  catch(error){
+    if(!finalize||!(error instanceof ProviderOutputShapeError))throw error;
+    const retryPrompt=`${prompt}\n\nSTRICT_VALIDATION_RETRY: output_shape. The previous structured output was rejected. Produce a fresh complete response using only the original transcript and rules. Do not reuse unsupported facts. This feedback contains no customer text or field name.`;
+    try{
+      const retried=await structuredRequest(config,retryPrompt,INTERVIEW_SCHEMA,requestName,input.usageContext);
+      try{return validateInterviewTurn(retried,extractionInput)}
+      catch(retryError){throw new ProviderExtractionValidationError(extractionValidationCategory(retryError))}
+    }catch(retryError){
+      if(retryError instanceof ProviderExtractionValidationError)throw retryError;
+      if(retryError instanceof ProviderOutputShapeError)throw new ProviderExtractionValidationError('output_shape');
+      throw retryError;
+    }
+  }
   try{
     // Ground facts and reject unsafe replies before applying local dialogue guidance.
     const turn=validateInterviewTurn(parsed,extractionInput);

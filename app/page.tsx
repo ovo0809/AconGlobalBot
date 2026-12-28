@@ -5,7 +5,7 @@ import type { Bootstrap, Case, Category, FactStatus, Message, ProfileField, Repo
 import { BrowserVoiceClient, type BrowserVoiceState } from '../lib/browser-voice';
 import { factLabels, demandStatusLabels, formatFactValue } from '../lib/report-labels';
 import { presentKnowledgeSources, presentReport } from '../lib/report-presentation';
-import { RecordingPanel } from './recording-panel';
+import { RecordingPanel, TranscriptHints } from './recording-panel';
 import { UsageReconciliationPanel } from './usage-reconciliation-panel';
 import { MaterialLibrary } from './material-library';
 
@@ -55,7 +55,8 @@ function Icon({ name }: { name: 'search' | 'plus' | 'user' | 'chat' | 'file' | '
 }
 
 async function getBootstrap(caseId?: string): Promise<Bootstrap> {
-  const url = caseId ? `/api/bootstrap?caseId=${encodeURIComponent(caseId)}` : '/api/bootstrap';
+  const params=new URLSearchParams(window.location.search);
+  const url = params.has('review')?'/api/bootstrap?'+new URLSearchParams({caseId:params.get('caseId')||'',review:params.get('review')||''}):caseId ? `/api/bootstrap?caseId=${encodeURIComponent(caseId)}` : '/api/bootstrap';
   const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
   if(response.status===404&&caseId){
     const problem=await response.json().catch(()=>null) as {code?:string}|null;
@@ -156,6 +157,7 @@ export default function Home() {
       });
       const result = await response.json() as ActionResult;
       if (!response.ok) throw new Error(result.error || '操作未完成，请重试。');
+      if(body.action==='review')setToast({kind:'success',text:body.decision==='approved'?'已批准这份报告':'已退回顾问补充'});
       if(body.action==='enterClient'){
         sessionChannel.current?.postMessage({type:'session-boundary'});
         discardWorkspace();
@@ -225,7 +227,7 @@ function InternalWorkspace({ data, busy, act, refresh, handback, setHandback, se
   const [newClient, setNewClient] = useState(false);
   const [reportOpen, setReportOpen] = useState(data.user?.role==='reviewer');
   const [reviewScope, setReviewScope] = useState<ReviewScope>('pending');
-  const [handoff, setHandoff] = useState(false);
+
   const [mobileDetail, setMobileDetail] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Case | null>(null);
   const [purgeTarget, setPurgeTarget] = useState<Case | null>(null);
@@ -240,7 +242,7 @@ function InternalWorkspace({ data, busy, act, refresh, handback, setHandback, se
     const difference=Date.parse(left[caseDateKey])-Date.parse(right[caseDateKey]);
     return caseSort.endsWith('_asc')?difference:-difference;
   });
-  const reviewTitle = reviewScope==='all' ? '已交接案例' : data.user?.role==='reviewer' ? '待我复核' : '待 Charles 复核';
+  const reviewTitle = reviewScope==='all' ? '已交接案例' : data.user?.role==='reviewer' ? '等我批准' : '待 Charles 复核';
   const reviewDescription = reviewScope==='all' ? '查看已交接案例的当前状态，包括已复核、退回补问和后续更新。' : data.user?.role==='reviewer' ? '仅显示分配给您的待复核案例。' : '仅显示已提交给 Charles、等待复核的案例。报告草稿请在“客户”中处理。';
   const reviewEmptyDescription = data.user?.role==='reviewer' ? '顾问提交并分配给您的案例会出现在这里。' : '在“客户”的内部报告中提交 Charles 复核后，案例会出现在这里。';
 
@@ -251,6 +253,12 @@ function InternalWorkspace({ data, busy, act, refresh, handback, setHandback, se
     return()=>window.clearTimeout(timer);
   },[activeCaseId,data.reports.length,refresh,reportJob?.caseId,reportJob?.status]);
 
+  useEffect(()=>{
+    if(data.user?.role!=='advisor'||data.activeCase?.status!=='pending_review'||!activeCaseId)return;
+    const pending=data.notifications.some(j=>j.type==='review_request'&&j.status==='pending');
+    const timer=window.setInterval(()=>{if(!document.hidden&&!busy)void refresh(activeCaseId).catch(()=>undefined);},pending?1500:8000);
+    return ()=>window.clearInterval(timer);
+  },[activeCaseId,busy,data.user?.role,data.activeCase?.status,data.notifications,refresh]);
   async function selectCase(item: Case) {
     const version=++selectionVersion.current;
     selectedCaseIdRef.current = item.id; setDeleteTarget(null); setReportOpen(nav==='review');
@@ -297,6 +305,17 @@ function InternalWorkspace({ data, busy, act, refresh, handback, setHandback, se
       setToast({kind:'success',text:'案例及本应用中的历史资料已彻底删除，无法还原。'});
     } catch(error) { setToast({kind:'error',text:error instanceof Error?error.message:'删除未完成，请重试。'}); }
   }
+  const link=new URLSearchParams(window.location.search).get('review');
+  if(link){
+    const target=data.notifications.find(j=>j.type==='review_request'&&j.id===link);
+    const report=data.reports.find(r=>r.version===target?.reportVersion&&r.snapshotId===target?.snapshotId);
+    return <main className="approval-letter">
+      <nav><form action="/" method="get"><button className="text-button" type="submit">返回工作台</button></form><button className="text-button" onClick={()=>void logout()}>退出</button></nav>
+      {data.user?.role==='reviewer'&&report?<ReportView key={report.snapshotId} data={data} report={report} act={act} busy={busy}/>:
+        <EmptyState title="无法打开这份报告" body="请使用被分配的 Charles 账号登录，并确认审批链接完整。"/>}
+      <ToastView toast={toast}/>
+    </main>;
+  }
   if (data.user?.role === 'admin') return <AdminScreen data={data} busy={busy} act={act} refresh={refresh} logout={logout} toast={toast}/>;
 
   return <main className="app-shell">
@@ -322,12 +341,12 @@ function InternalWorkspace({ data, busy, act, refresh, handback, setHandback, se
       <header className="workspace-header"><div>{nav!=='settings'&&nav!=='trash'&&nav!=='materials'&&<button className="icon-button mobile-back" aria-label="返回案例列表" onClick={()=>setMobileDetail(false)}>‹</button>}<div className="workspace-title"><h1>{nav==='settings'?'账户设置':nav==='trash'?'已删除案例':nav==='materials'?'参考资料库':activeCase?.clientName||'选择一个案例'}</h1></div>{activeCase && nav!=='settings'&&nav!=='trash'&&nav!=='materials' && <span className={`status status-${activeCase.status}`}>{statusNames[activeCase.status]||activeCase.status}</span>}</div><div className="header-actions">{data.demo&&<span className="demo-pill">{data.publicAccess?'共享语音测试版':data.sharedDemo?'共享模拟测试版':'合成数据'}</span>}<button className="text-button" onClick={()=>void logout()}><Icon name="exit"/>退出</button></div></header>
       {data.publicAccess&&<p className="shared-demo-notice">真实 AI 与连续语音测试 · 仅使用虚构资料 · 允许麦克风后开始 · 邮件仅预览</p>}
       {data.sharedDemo&&<p className="shared-demo-notice">仅使用虚构资料 · 文字回复与报告由演示规则生成 · 邮件仅预览 · 真实连续语音未启用</p>}
-      {nav==='materials'&&data.user?.role==='reviewer' ? <MaterialLibrary csrf={data.csrf} cases={data.cases} activeCaseId={activeCase?.id}/> : nav==='settings'||nav==='materials' ? <UserSettings user={data.user!}/> : nav==='trash' ? <DeletedCases cases={data.deletedCases??[]} busy={Boolean(busy)} onRestore={restoreCase} onPurge={setPurgeTarget}/> : activeCase ? <CaseWorkspace key={`${nav}:${activeCase.id}`} data={data} busy={busy} act={act} reportOpen={reportOpen} reviewMode={nav==='review'} setReportOpen={setReportOpen} setToast={setToast} setHandoff={setHandoff} onDelete={()=>setDeleteTarget(activeCase)} onRefresh={async()=>{await refresh(activeCase.id);}}/> : nav==='review' ? <div className="welcome-workspace"><h2>{scopedCases.length?'请选择一个复核案例':'当前没有可查看的复核案例'}</h2><p>{scopedCases.length?'从左侧列表选择案例，查看报告与来源。':reviewDescription}</p></div> : <WelcomeWorkspace advisor={data.user?.name||''} onNew={()=>setNewClient(true)} reviewer={data.user?.role==='reviewer'}/>}{/* Materials are reviewer-only even if stale UI state survives a session change. */}
+      {nav==='materials'&&data.user?.role==='reviewer' ? <MaterialLibrary csrf={data.csrf} cases={data.cases} activeCaseId={activeCase?.id}/> : nav==='settings'||nav==='materials' ? <UserSettings user={data.user!}/> : nav==='trash' ? <DeletedCases cases={data.deletedCases??[]} busy={Boolean(busy)} onRestore={restoreCase} onPurge={setPurgeTarget}/> : activeCase ? <CaseWorkspace key={`${nav}:${activeCase.id}`} data={data} busy={busy} act={act} reportOpen={reportOpen} reviewMode={nav==='review'} setReportOpen={setReportOpen} setToast={setToast} onDelete={()=>setDeleteTarget(activeCase)} onRefresh={async()=>{await refresh(activeCase.id);}}/> : nav==='review' ? <div className="welcome-workspace"><h2>{scopedCases.length?'请选择一个复核案例':'当前没有可查看的复核案例'}</h2><p>{scopedCases.length?'从左侧列表选择案例，查看报告与来源。':reviewDescription}</p></div> : <WelcomeWorkspace advisor={data.user?.name||''} onNew={()=>setNewClient(true)} reviewer={data.user?.role==='reviewer'}/>}{/* Materials are reviewer-only even if stale UI state survives a session change. */}
     </section>
     {newClient && <NewClientModal busy={busy==='createClient'} onClose={()=>setNewClient(false)} onSubmit={async form=>{ const result=await act({action:'createClient',...form}); setNewClient(false); selectedCaseIdRef.current=result?.caseId; setToast({kind:'success',text:'客户档案与首个案例已建立。'}); }}/>}
     {deleteTarget && <DeleteCaseModal caseRecord={deleteTarget} busy={busy==='deleteCase'} onClose={()=>setDeleteTarget(null)} onConfirm={deleteCase}/>}
     {purgeTarget&&<PurgeCaseModal key={purgeTarget.id} caseRecord={purgeTarget} busy={busy==='purgeCase'} onClose={()=>setPurgeTarget(null)} onConfirm={purgeCase}/>}
-    {handoff && <HandoffBanner onClose={()=>setHandoff(false)}/>} {handback&&<HandbackBanner onClose={()=>setHandback(false)}/>}<ToastView toast={toast}/>
+    {handback&&<HandbackBanner onClose={()=>setHandback(false)}/>}<ToastView toast={toast}/>
   </main>;
 }
 
@@ -351,7 +370,7 @@ function WelcomeWorkspace({advisor,onNew,reviewer}:{advisor:string;onNew:()=>voi
   return <div className="welcome-workspace"><div className="welcome-orb">A</div><span className="eyebrow">您好，{advisor}</span><h2>{reviewer?'从待复核队列开始':'今天，从一段清楚的对话开始。'}</h2><p>{reviewer?'请选择左侧案例，核对来源、缺失信息与四类初步方向。':'先收齐六项基础资料，再将设备交给客户进入受限访谈模式。'}</p>{!reviewer&&<button className="button button-primary" onClick={onNew}><Icon name="plus"/>建立合成客户</button>}</div>;
 }
 
-function CaseWorkspace({data,busy,act,reportOpen,reviewMode,setReportOpen,setToast,setHandoff,onDelete,onRefresh}:{data:Bootstrap;busy:string;act:ActionFn;reportOpen:boolean;reviewMode:boolean;setReportOpen:(v:boolean)=>void;setToast:(v:Toast)=>void;setHandoff:(v:boolean)=>void;onDelete:()=>void;onRefresh:()=>Promise<void>}) {
+function CaseWorkspace({data,busy,act,reportOpen,reviewMode,setReportOpen,setToast,onDelete,onRefresh}:{data:Bootstrap;busy:string;act:ActionFn;reportOpen:boolean;reviewMode:boolean;setReportOpen:(v:boolean)=>void;setToast:(v:Toast)=>void;onDelete:()=>void;onRefresh:()=>Promise<void>}) {
   const caseRecord=data.activeCase!;
   const client=data.clients.find(item=>item.id===caseRecord.clientId);
   const latest=data.reports[0];
@@ -361,6 +380,7 @@ function CaseWorkspace({data,busy,act,reportOpen,reviewMode,setReportOpen,setToa
   const [recordingOpened,setRecordingOpened]=useState(recordingInProgress);
   const openRecording=()=>{setRecordingOpened(true);setTab('recording');setReportOpen(false);};
   useEffect(()=>{ if(reportOpen)setTab('report'); },[reportOpen]);
+  if(data.user?.role==='reviewer')return <div className="workspace-body"><ReportView data={data} report={latest} act={act} busy={busy}/></div>;
   const enterClient=async()=>{try{await act({action:'enterClient',caseId:caseRecord.id});}catch{/* act keeps a failed session refresh on the safe reconnect screen. */}};
   return <>
     <div className="case-banner">
@@ -372,7 +392,7 @@ function CaseWorkspace({data,busy,act,reportOpen,reviewMode,setReportOpen,setToa
       {canRecord&&!data.publicAccess&&<button className={tab==='recording'?'active':''} onClick={openRecording}>会谈录音</button>}
     </nav>
     <div className="workspace-body">
-      {tab==='conversation'&&<ConversationView data={data}/>} {tab==='profile'&&<ProfileView data={data} act={act} busy={busy} setToast={setToast}/>} {tab==='report'&&<ReportView data={data} report={latest} act={act} busy={busy} setHandoff={setHandoff}/>} {tab==='mail'&&<MailView data={data} report={latest} act={act} busy={busy}/>}
+      {tab==='conversation'&&<ConversationView data={data}/>} {tab==='profile'&&<ProfileView data={data} act={act} busy={busy} setToast={setToast}/>} {tab==='report'&&<ReportView data={data} report={latest} act={act} busy={busy}/>} {tab==='mail'&&<MailView data={data} report={latest} act={act} busy={busy}/>}
       {canRecord&&!data.publicAccess&&recordingOpened&&<div hidden={tab!=='recording'}><RecordingPanel caseId={caseRecord.id} csrf={data.csrf} onChanged={onRefresh}/></div>}
     </div>
   </>;
@@ -381,7 +401,7 @@ function CaseWorkspace({data,busy,act,reportOpen,reviewMode,setReportOpen,setToa
 function ConversationView({data}:{data:Bootstrap}) {
   const messages=data.messages;
   return <section className="conversation-view"><div className="timeline-heading"><div><span className="section-kicker">THE CONVERSATION</span><h3>访谈记录</h3><p>每一次倾听，都为下一步规划留下依据。最终转写将作为事实来源。</p></div><span className="source-pill">{data.capabilities.voiceConfigured?'真实语音已配置':'模拟语音／文字记录'}</span></div>
-    <div className="message-history">{messages.length?messages.map(message=><article key={message.id} className={`history-message ${message.role}`}><span className="message-role">{message.role==='assistant'?'Aeconn 助手':'客户'}</span><p>{message.text}</p><footer><time>{new Date(message.createdAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</time>{message.sourceKind==='advisor_reviewed_recording'&&<span>顾问核对的录音客户发言</span>}{message.responseStatus?<span className="warning-text">{responseStatusLabel(message.responseStatus)}</span>:message.interrupted&&<span>已被打断</span>}{!message.final&&<span className="warning-text">转写待确认</span>}</footer></article>):<EmptyState title="还没有访谈记录" body="进入客户模式，选择一个入口后即可开始。"/>}</div>
+    <div className="message-history">{messages.length?messages.map(message=><article key={message.id} className={`history-message ${message.role}`}><span className="message-role">{message.role==='assistant'?'Aeconn 助手':'客户'}</span><p>{message.text}</p>{data.user?.role==='advisor'&&message.role==='user'&&message.final&&message.eventId.includes(':voice:')&&<TranscriptHints text={message.text}/>}<footer><time>{new Date(message.createdAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</time>{message.sourceKind==='advisor_reviewed_recording'&&<span>顾问核对的录音客户发言</span>}{message.responseStatus?<span className="warning-text">{responseStatusLabel(message.responseStatus)}</span>:message.interrupted&&<span>已被打断</span>}{!message.final&&<span className="warning-text">转写待确认</span>}</footer></article>):<EmptyState title="还没有访谈记录" body="进入客户模式，选择一个入口后即可开始。"/>}</div>
   </section>;
 }
 
@@ -396,38 +416,87 @@ function ProfileView({data,act,busy,setToast}:{data:Bootstrap;act:ActionFn;busy:
   </section>;
 }
 
-function ReportView({data,report,act,busy,setHandoff}:{data:Bootstrap;report?:ReportRecord;act:ActionFn;busy:string;setHandoff:(v:boolean)=>void}) {
+function ReportView({data,report,act,busy}:{data:Bootstrap;report?:ReportRecord;act:ActionFn;busy:string}) {
   const reportJob=data.reportJob;
   const jobActive=reportJob?.status==='queued'||reportJob?.status==='generating';
+  if(!report&&data.user?.role==='reviewer')return <EmptyState title="尚无报告" body="请等待顾问提交报告。"/>;
   if(!report) return <section className="report-empty"><div className="report-illustration">{jobActive?<div className="loader"/>:<Icon name={reportJob?.status==='failed'?'alert':'file'}/>}</div><h3>{jobActive?'正在后台生成内部报告':reportJob?.status==='failed'?'报告生成未完成':'内部报告尚未生成'}</h3><p>{jobActive?'您可以继续查看访谈记录，报告和 PDF 就绪后会自动更新。':reportJob?.status==='failed'?'访谈资料已经保存，可以安全重试。':'结束访谈后会自动生成绑定确定快照的报告与 PDF。模拟分析会明确标识。'}</p>{!jobActive&&<button className="button button-primary" disabled={busy==='generateReport'} onClick={()=>void act({action:'generateReport',caseId:data.activeCase!.id})}><Icon name="retry"/>{busy==='generateReport'?'正在重试…':reportJob?.status==='failed'?'重试生成报告':'生成报告'}</button>}</section>;
-  return <section className="report-view"><div className="report-meta"><div><span className="eyebrow">内部使用 · v{report.version}</span><h2>{report.title}</h2><p>{report.summary}</p></div><div className="report-actions"><span className={`status ${report.reviewStatus==='approved'?'status-approved':''}`}>{statusNames[report.reviewStatus]||report.reviewStatus}</span><a className="button button-secondary" href={report.pdfUrl} target="_blank" rel="noreferrer"><Icon name="download"/>预览 PDF</a></div></div>
+  const reviewer=data.user?.role==='reviewer';
+  const sections=presentReport(report).sections;
+  return <section className="report-view">
+    <div className="report-meta"><div><span className="eyebrow">内部使用 · v{report.version}</span><h2>{report.title}</h2></div>
+    <div className="report-actions"><a className="button button-secondary" href={report.pdfUrl} target="_blank" rel="noreferrer"><Icon name="download"/>预览 PDF</a></div></div>
+    {report.stale&&<div className="disclosure warning"><b>旧版仅供查看，请由顾问提交最新报告。</b></div>}
+    <ApprovalPanel key={report.snapshotId} data={data} report={report} act={act} busy={busy}/>
+    {reviewer?<><div className="review-reader">{sections.map((section,i)=><section key={section.title}><h3>{section.title}</h3>
+      <p>{section.body}</p>{i===4&&<SourceNotes report={report}/>}</section>)}</div></>:<>
+    <p>{report.summary}</p>
     {jobActive&&<div className="disclosure"><div className="loader loader-small"/><p><b>新版本正在后台生成</b><br/>当前报告仍可查看，生成完成后会自动更新。</p></div>}
     {reportJob?.status==='failed'&&<div className="disclosure warning"><Icon name="alert"/><p><b>新版本生成未完成</b><br/>事实与旧报告均已保存，可安全重试。</p><button className="button button-secondary" disabled={busy==='generateReport'} onClick={()=>void act({action:'generateReport',caseId:data.activeCase!.id})}>重试</button></div>}
     <div className="disclosure"><Icon name="alert"/><p><b>{report.provider.includes('mock')?'演示规则，待业务审核':'已配置云端分析'}</b><br/>{report.provider.includes('mock')?'本报告由确定性演示规则生成，不代表保险建议或业务准确率。':`分析来源：${report.provider}`}</p></div>
-    {report.stale&&<div className="disclosure warning"><Icon name="alert"/><p><b>这不是最新事实版本</b><br/>事实已修改，请重新生成后再确认发送。</p></div>}
     <div className="disclosure"><Icon name="file"/><p><b>报告依据 {report.facts.length} 项已保存事实</b><br/>“资料不足”表示本次未采集到足够信息，不代表客户没有需求。语音可能识别有误，未进入事实表的内容请到访谈记录核对。</p></div>
-    <div className="report-sections">{presentReport(report).sections.map((section,index)=><details open={index===0} key={section.title}><summary>{section.title}</summary><p>{section.body}</p></details>)}<details><summary>来源编号与版本信息</summary><p>客户事实来源和知识资料来源分开保存；下载的 PDF 与邮件预览保留生成时的版本。</p>{presentReport(report).references.map(ref=><p key={ref.id}>{ref.label}：{ref.id}</p>)}{presentReport(report).knowledgeSources.length?<KnowledgeSources sources={report.knowledge!.sources} analyses={report.analyses} allowPrivateLinks={data.user?.role==='reviewer'}/>:<p>本报告没有保存知识资料引用。</p>}<p>案例编号：{report.caseId}<br/>客户编号：{report.clientId}<br/>报告版本：{report.version}<br/>快照编号：{report.snapshotId}</p></details></div>
+    <div className="report-sections">{presentReport(report).sections.map((section,index)=><details open={index===0} key={section.title}><summary>{section.title}</summary><p>{section.body}</p></details>)}<details><summary>来源编号与版本信息</summary><p>客户事实来源和知识资料来源分开保存；下载的 PDF 与邮件预览保留生成时的版本。</p>{presentReport(report).references.map(ref=><p key={ref.id}>{ref.label}：{ref.id}</p>)}{presentReport(report).knowledgeSources.length?<KnowledgeSources sources={report.knowledge!.sources} analyses={report.analyses} allowPrivateLinks={false}/>:<p>本次报告检索未保留片段。访谈时的引用见第五部分。</p>}<p>案例编号：{report.caseId}<br/>客户编号：{report.clientId}<br/>报告版本：{report.version}<br/>快照编号：{report.snapshotId}</p></details></div>
     {report.editorial&&<div className="report-sections"><details className="report-editorial"><summary>报告校对 · {report.editorial.status==='needs_attention'?'有待核对项':'结构检查已完成'}</summary><p>此项仅检查结构与明显矛盾，不能代替事实核验或 Charles 人工复核。历史版本的校对结果不会随新事实重算。</p><p>阅读对象：{report.editorial.brief.audience}<br/>报告用途：{report.editorial.brief.purpose}</p>{report.editorial.checks.map(check=><p key={check.id}><b>{check.question}</b><br/>{check.answer}</p>)}{report.editorial.issues.map((issue,index)=><p key={`${issue.code}-${index}`}>待核对：{issue.message}</p>)}</details></div>}
     <div className="analysis-grid">{report.analyses.map(item=><article key={item.category}><span>{categories.find(c=>c.id===item.category)?.title}</span><b>{statusNames[item.status]||item.status.replaceAll('_',' ')}</b><p>{item.reasonSummary}</p><small>待补充：{[...new Set(item.missingFields.map(key=>factLabels[key]||key))].join('、')||'无列出项'}</small></article>)}</div>
-    <div className="report-footer-actions">{data.user?.role==='advisor'&&<button className="button button-primary" disabled={busy==='submitReview'||data.activeCase?.status==='pending_review'} onClick={()=>void act({action:'submitReview',caseId:report.caseId})}>{data.activeCase?.status==='pending_review'?'已提交，等待 Charles 复核':'提交 Charles 复核'}</button>}{data.user?.role==='reviewer'&&<ReviewActions report={report} act={act} busy={busy} setHandoff={setHandoff}/>}</div>
+    </>}
   </section>;
 }
 
 function KnowledgeSources({sources,analyses,allowPrivateLinks=false}:{allowPrivateLinks?:boolean;sources:NonNullable<Bootstrap['messages'][number]['knowledge']>['sources'];analyses:ReportRecord['analyses']}) {
   const visible=presentKnowledgeSources(sources,analyses).map(source=>({...source,safeUrl:!allowPrivateLinks&&source.safeUrl?.startsWith('/api/')?null:source.safeUrl}));
   if(!visible.length)return null;
-  return <details className="knowledge-sources"><summary>检索到的参考资料 · {visible.length}</summary><p className="knowledge-boundary">资料与客户事实分开保存，仍需顾问与 Charles 复核。列入上下文不代表 AI 已实际引用。</p>{visible.map(source=><article key={`${source.id}:${source.revision}`}><div><b>{source.id} · {source.title}</b><span>{source.reviewStatus==='demo_unapproved'?'合成示例／未批准':'参考资料／待人工复核'}</span></div><small>{source.path} · {source.lineLabel} · 版本 {source.revision}</small><small>{source.citedBy.length?`AI 标注用于：${source.citedBy.map(category=>categories.find(item=>item.id===category)?.title||category).join('、')}`:'未被模型标注为引用'}</small><blockquote>{source.excerpt}</blockquote>{source.safeUrl?<a href={source.safeUrl} target="_blank" rel="noreferrer">查看固定版本原文</a>:<span className="muted-source">来源摘录已保存在报告中；原文件按访问权限查看</span>}</article>)}</details>;
+  return <details className="knowledge-sources"><summary>检索到的参考资料 · {visible.length}</summary><p className="knowledge-boundary">资料与客户事实分开保存，仍需顾问与 Charles 复核。列入上下文不代表 AI 已实际引用。</p>{visible.map(source=><article key={`${source.id}:${source.revision}`}><div><b>{source.id} · {source.title}</b><span>{source.reviewStatus==='demo_unapproved'?'合成示例／未批准':source.path.startsWith('drive/')?'已复核 · 仅供参考':'参考资料／待人工复核'}</span></div><small>{source.path} · {source.lineLabel} · 版本 {source.revision}</small><small>{source.citedBy.length?`AI 标注用于：${source.citedBy.map(category=>categories.find(item=>item.id===category)?.title||category).join('、')}`:'四类分析中未被模型标注为引用，访谈问答来源见第五部分'}</small>{source.excerpt&&<blockquote>{source.excerpt}</blockquote>}{source.safeUrl?<a href={source.safeUrl} target="_blank" rel="noreferrer">查看固定版本原文</a>:<span className="muted-source">来源摘录已保存在报告中；原文件按访问权限查看</span>}</article>)}</details>;
 }
 
-function ReviewActions({report,act,busy,setHandoff}:{report:ReportRecord;act:ActionFn;busy:string;setHandoff:(v:boolean)=>void}) {
+function ApprovalPanel({data,report,act,busy}:{data:Bootstrap;report:ReportRecord;act:ActionFn;busy:string}){
+  const [returning,setReturning]=useState(false);
   const [reason,setReason]=useState('');
-  const submit=async(decision:string)=>{await act({action:'review',caseId:report.caseId,decision,reason});if(decision==='approved')setHandoff(true);};
-  return <div className="review-actions"><header><h3>人工复核</h3><p>核对报告与事实来源后，记录本次复核意见。</p></header><label>复核理由／备注<textarea value={reason} onChange={e=>setReason(e.target.value)} placeholder="请记录复核依据；退回或修改时说明具体原因"/></label><div><button className="button button-secondary" disabled={!reason||busy==='review'} onClick={()=>void submit('returned')}>退回补问</button><button className="button button-secondary" disabled={!reason||busy==='review'} onClick={()=>void submit('amended')}>记录修改</button><button className="button button-primary" disabled={!reason||busy==='review'} onClick={()=>void submit('approved')}><Icon name="check"/>确认复核</button></div></div>;
+  const binding={caseId:report.caseId,version:report.version,snapshotId:report.snapshotId};
+  const task=data.notifications.find(job=>job.type==='review_request'&&job.reportVersion===report.version&&job.snapshotId===report.snapshotId);
+  const decision=data.reviews.find(item=>item.reportVersion===report.version&&(!item.snapshotId||item.snapshotId===report.snapshotId));
+  const previous=data.reviews.at(-1);
+  const send=(action:string,values:Record<string,string>={})=>void act({action,...binding,...values}).catch(()=>undefined);
+  const disabled=!!busy||report.stale||!!data.reportJob&&data.reportJob.status!=='ready';
+  const reviewer=data.user?.role==='reviewer';
+  if(data.publicAccess)return null;
+  if(decision)return <div className="approval-panel" role="status"><b>{decision.decision==='approved'?'Charles 已批准':decision.decision==='returned'?'Charles 已退回补充':'Charles 已复核'} · v{report.version}</b>
+    <span>{new Date(decision.createdAt).toLocaleString('zh-CN')}</span><p>{decision.reason}</p></div>;
+  if(report.stale)return null;
+  if(reviewer){
+    if(!task||data.activeCase?.status!=='pending_review')return <p className="disclosure">此版本尚未提交审批。</p>;
+    return <div className="approval-panel">
+      <div className="approval-buttons"><button type="button" className="button button-primary" disabled={disabled} onClick={()=>send('review',{decision:'approved'})}><Icon name="check"/>批准这份报告</button>
+        <span>我已核对这份报告，同意批准</span>
+        <button type="button" className="button button-secondary" disabled={disabled} aria-expanded={returning} onClick={()=>setReturning(!returning)}>退回补充</button></div>
+      {returning&&<form onSubmit={e=>{e.preventDefault();if(reason.trim())send('review',{decision:'returned',reason:reason.trim()})}}>
+        <label>哪一项需要补充？<textarea autoFocus rows={3} maxLength={2000} value={reason} onChange={e=>setReason(e.target.value)}/></label>
+        <button className="button button-primary" disabled={disabled||!reason.trim()}>确认退回</button></form>}
+    </div>;
+  }
+  if(task)return <div className="approval-panel" role="status"><b>已交给 Charles，等待批准</b>
+    {task.status==='dry_run'&&<span>演示模式，邮件未寄出</span>}
+    {task.status==='pending'&&<span>审批邮件正在排队</span>}
+    {task.status==='accepted'&&<span>邮件服务已接收</span>}
+    {task.status==='unknown'&&<span>邮件投递待核实，请勿重复发送</span>}
+    {task.status==='failed'&&<div className="approval-buttons"><span>站内已提交，邮件未发出</span><button className="button button-secondary" disabled={disabled} onClick={()=>send('retryReviewMail')}>补发邮件</button></div>}
+  </div>;
+  return <div className="approval-panel">
+    {previous&&<p>上次审批 · v{previous.reportVersion} · {previous.decision==='returned'?'退回补充':'已复核'} · {new Date(previous.createdAt).toLocaleString('zh-CN')}<br/>{previous.reason}</p>}
+    <div className="approval-buttons"><button className="button button-primary" disabled={disabled} onClick={()=>send('submitReview')}><Icon name="send"/>发给 Charles 审批</button><span>Charles 会在系统和邮件中收到这份报告</span></div>
+    {data.capabilities.reviewMailDemo!==false&&<small>演示模式，邮件未寄出</small>}
+  </div>;
+}
+
+function SourceNotes({report}:{report:ReportRecord}){
+  if(!report.reviewedSources?.length)return null;
+  return <section className="review-source-notes"><h3>本次回答参考了什么</h3>{report.reviewedSources.map(s=><article key={s.label}>
+    <b>{s.label} · {s.title}</b><small>{s.location}</small><p>{s.text}</p>
+  </article>)}</section>;
 }
 
 function MailView({data,report,act,busy}:{data:Bootstrap;report?:ReportRecord;act:ActionFn;busy:string}) {
   if(!report)return <EmptyState title="没有可预览的通知" body="先生成内部报告与实际 PDF 附件。"/>;
-  const jobs=data.notifications.filter(job=>job.reportVersion===report.version);
+  const jobs=data.notifications.filter(job=>job.type!=='review_request'&&job.reportVersion===report.version);
   return <section><div className="section-heading"><div><h3>通知预览</h3><p>公司与归属顾问分别收到完整正文及同版本 PDF。</p></div><span className="source-pill source-warning">MAIL_MODE · DRY RUN</span></div>
     <div className="mail-policy"><Icon name="alert"/><div><b>当前仅预览，不会实际发送</b><p>未复核草稿政策：{data.settings?.unreviewedSendPolicy||'pending'}。发送批准与 Charles 复核保持独立。</p></div></div>
     <div className="recipient-row">{report.recipients.map(recipient=><div key={recipient.email}><span className="avatar avatar-soft">{recipient.name.slice(0,1)}</span><p><b>{recipient.name}</b><small>{recipient.email}</small></p><span className={`verification ${recipient.verified?'verified':''}`}>{recipient.verified?'已核验':'未核验'}</span></div>)}</div>
@@ -481,8 +550,6 @@ function FactModal({fact,busy,onClose,onSave}:{fact:ProfileField;busy:boolean;on
   const isMoney=moneyFactKeys.has(fact.key); const [value,setValue]=useState(String(fact.value??'')); const [currency,setCurrency]=useState(fact.currency||'USD'); const [period,setPeriod]=useState(fact.period||'year'); const [status,setStatus]=useState(fact.factStatus); const [reason,setReason]=useState(''); const noValue=status==='unknown'||status==='declined';
   return <div className="modal-backdrop"><section className="modal"><header><div><span className="eyebrow">修正事实</span><h2>{factLabels[fact.key]||fact.key}</h2></div><button className="icon-button" onClick={onClose}><Icon name="close"/></button></header><form onSubmit={e=>{e.preventDefault();void onSave({key:fact.key,value:noValue?null:isMoney?Number(value):value,currency:isMoney&&!noValue?currency:null,period:isMoney&&!noValue?period:null,factStatus:status,reason})}}><label>内容<input type={isMoney?'number':'text'} min={isMoney?'0':undefined} value={noValue?'':value} onChange={e=>setValue(e.target.value)} disabled={noValue} required={!noValue}/></label>{isMoney&&!noValue&&<div className="form-grid"><label>币种<select value={currency} onChange={e=>setCurrency(e.target.value)}><option>USD</option><option>CNY</option><option>CAD</option><option>EUR</option><option>HKD</option></select></label><label>周期<select value={period} onChange={e=>setPeriod(e.target.value)}><option value="month">每月</option><option value="year">每年</option><option value="once">一次性／余额</option></select></label></div>}<label>事实状态<select value={status} onChange={e=>setStatus(e.target.value as FactStatus)}>{Object.entries(factStatusNames).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label><label>修正理由 *<textarea value={reason} onChange={e=>setReason(e.target.value)} required/></label><div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>取消</button><button className="button button-primary" disabled={busy}>{busy?'正在保存…':'保存并创建新版本'}</button></div></form></section></div>;
 }
-
-function HandoffBanner({onClose}:{onClose:()=>void}) {return <div className="handoff-banner" role="status"><span className="success-ring"><Icon name="check"/></span><div><b>复核已完成</b><p>人工标记可进入现有报价流程；系统没有生成报价。</p></div><button onClick={onClose} className="icon-button"><Icon name="close"/></button></div>}
 
 function HandbackBanner({onClose}:{onClose:()=>void}) {return <div className="handoff-banner handback-banner" role="status"><span className="success-ring"><Icon name="check"/></span><div><b>设备已回到顾问模式</b><p>请确认手机已交还。报告会在服务端后台生成，内部内容不会自动展开或朗读。</p></div><button onClick={onClose} className="icon-button" aria-label="关闭提示"><Icon name="close"/></button></div>}
 
