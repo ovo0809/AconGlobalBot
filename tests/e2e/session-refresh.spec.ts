@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { Message } from '../../lib/domain';
 
 function bootstrap() {
   return {
@@ -21,7 +22,8 @@ for(const failBootstrap of [false,true]){
     const record={id:'boundary-case',clientId:'boundary-client',ownerAgentId:'boundary-advisor',assignedReviewerId:'reviewer-refresh',status:'draft',entry:null,reportVersion:0,createdAt:'2026-10-31T00:00:00Z',updatedAt:'2026-10-31T00:00:00Z',clientName:'合成权限边界客户'};
     const advisor={...bootstrap(),user:{...bootstrap().user,id:record.ownerAgentId,role:'advisor'},cases:[record],activeCase:record,
       clients:[{id:record.clientId,name:record.clientName,state:'CA',language:'中文',ownerAgentId:record.ownerAgentId}],
-      messages:[{id:'private-message',caseId:record.id,sessionId:'advisor-note',role:'user',text:'仅顾问可见的合成历史',final:true}]};
+      messages:[{id:'private-message',caseId:record.id,sessionId:'advisor-note',turnId:'private-turn',eventId:'private-event',
+        role:'user',text:'仅顾问可见的合成历史',final:true,interrupted:false,createdAt:record.createdAt} satisfies Message]};
     await context.route('**/api/bootstrap*',async route=>{
       if(!entered)return route.fulfill({json:advisor});
       checks++;await release.promise;
@@ -33,6 +35,7 @@ for(const failBootstrap of [false,true]){
     });
     await page.goto('/');await expect(page.locator('.case-sidebar')).toBeVisible();
     const mirror=await context.newPage();await mirror.goto('/');await expect(mirror.locator('.case-sidebar')).toBeVisible();
+    for(const tab of [page,mirror])await expect(tab.getByText('仅顾问可见的合成历史',{exact:true})).toBeVisible();
     await page.getByRole('button',{name:'开始客户访谈'}).click();
     try{
       await expect.poll(()=>checks).toBeGreaterThanOrEqual(1);
