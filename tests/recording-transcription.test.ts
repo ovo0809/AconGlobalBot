@@ -55,6 +55,7 @@ test('Whisper multipart transcription settles trusted duration usage',async(t)=>
     assert.equal((options?.headers as Record<string,string>).Authorization,'Bearer synthetic-test-key');
     const form=options?.body as FormData;
     assert.equal(form.get('model'),'whisper-1');assert.equal(form.get('response_format'),'verbose_json');assert.equal(form.get('timestamp_granularities[]'),'segment');
+    const prompt=String(form.get('prompt'));assert(Buffer.byteLength(prompt,'utf8')<=220);assert.match(prompt,/IUL, LTC, DI/);assert.match(prompt,/annuity, premium, term life, USD/);assert.match(prompt,/每月，月缴，季缴，年缴/);assert.doesNotMatch(prompt,/\d/,'static vocabulary must not contain customer amounts, dates, or other numeric values');
     const file=form.get('file');assert(file instanceof Blob);assert.equal(file.type,'audio/wav');
     return openAIResponse(10,'客户计划明年开始。');
   });
@@ -65,7 +66,7 @@ test('Whisper multipart transcription settles trusted duration usage',async(t)=>
   const {db}=await import('../lib/db');assert.equal(db().prepare('SELECT outcome FROM ai_usage_completion_receipts WHERE call_id=?').get(record.id)?.outcome,'settled');
 });
 
-test('material transcription carries a bounded Unicode-safe suffix as Whisper context only',async(t)=>{
+test('Whisper uses static insurance vocabulary and only material transcription adds a bounded source suffix',async(t)=>{
   restoreEnv(t,['RECORDING_PROVIDER','OPENAI_API_KEY','RECORDING_TRANSCRIPTION_MODEL']);
   process.env.RECORDING_PROVIDER='openai';process.env.OPENAI_API_KEY='synthetic-test-key';process.env.RECORDING_TRANSCRIPTION_MODEL='whisper-1';
   const provider=await providerPromise,audio=await wav(1);const previousText=`应被丢弃 ${'长'.repeat(100)} 上一段结尾🛡️`;
@@ -74,8 +75,9 @@ test('material transcription carries a bounded Unicode-safe suffix as Whisper co
   await provider.transcribeRecordingChunk({audio,context:{caseId:'case-1',sessionId:'material-context'},provider:'openai',allowChunkTimingFallback:true,previousText});
   await provider.transcribeRecordingChunk({audio,context:{caseId:'case-1',sessionId:'material-context-empty'},provider:'openai',allowChunkTimingFallback:true,previousText:'   '});
   await provider.transcribeRecordingChunk({audio,context:{caseId:'case-1',sessionId:'strict-context'},provider:'openai',previousText});
-  assert.equal(network.mock.callCount(),3);assert.equal(typeof prompts[0],'string');assert(Buffer.byteLength(String(prompts[0]),'utf8')<=220);assert.match(String(prompts[0]),/上一段结尾🛡️$/);assert(!String(prompts[0]).includes('应被丢弃'));
-  assert.equal(prompts[1],null);assert.equal(prompts[2],null,'strict recording transcription never sends material context');
+  assert.equal(network.mock.callCount(),3);assert.equal(typeof prompts[0],'string');assert(Buffer.byteLength(String(prompts[0]),'utf8')<=220);assert.match(String(prompts[0]),/^IUL, LTC, DI/);assert.match(String(prompts[0]),/上一段结尾🛡️$/);assert(!String(prompts[0]).includes('应被丢弃'));
+  assert.equal(prompts[1],prompts[2]);assert.match(String(prompts[1]),/^IUL, LTC, DI/);assert(Buffer.byteLength(String(prompts[1]),'utf8')<=220);
+  assert(!String(prompts[2]).includes('上一段结尾'),'strict recording transcription receives vocabulary only, never prior source text');
 });
 
 test('transcription budget is checked before the OpenAI request',async(t)=>{

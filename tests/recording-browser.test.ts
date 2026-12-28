@@ -80,9 +80,15 @@ test('lost upload acknowledgement reconciles to server count before resume and f
     if(body.action==='finish'){finishExpected=body.expectedChunks??-1;finishLease=body.leaseToken;return Response.json(detail('queued'));}
     throw new Error(`Unexpected action ${body.action}`);
   }});
-  const states:string[]=[],client=new BrowserRecordingClient({caseId:'case-1',csrf:'csrf',onState:state=>states.push(state)});
+  const ticks:number[]=[];
+  const states:string[]=[],client=new BrowserRecordingClient({caseId:'case-1',csrf:'csrf',onState:state=>states.push(state),onDuration:seconds=>ticks.push(seconds)});
   await client.start();
-  FakeWorklet.instances[0].port.onmessage?.({data:new Float32Array(RECORDING_SAMPLE_RATE*RECORDING_CHUNK_SECONDS)});
+  ticks.length=0;
+  const block=new Float32Array(128);
+  for(let i=0;i<1250;i++)FakeWorklet.instances[0].port.onmessage?.({data:block});
+  assert.equal(ticks.length,10);
+  assert.equal(client.durationSeconds,10);
+  FakeWorklet.instances[0].port.onmessage?.({data:new Float32Array(RECORDING_SAMPLE_RATE*(RECORDING_CHUNK_SECONDS-10))});
   await waitUntil(()=>client.state==='error');
   assert.equal(serverCount,1);assert.equal(uploadCalls,1);
   await client.resume();assert.equal(client.state,'recording');assert.equal(uploadCalls,1);
@@ -118,4 +124,17 @@ test('a delayed page-hide pause response cannot clear a newer resumed lease',asy
   const client=new BrowserRecordingClient({caseId:'case-1',csrf:'csrf'});await client.start();pageHide?.();await new Promise(resolve=>setImmediate(resolve));await client.resume();
   resolvePause(Response.json(detail('paused')));await new Promise(resolve=>setImmediate(resolve));
   await client.finish();assert.equal(finishLease,'lease-2','the old page-hide response must not clear the replacement lease');await client.dispose();
+});
+
+test('a pause just before the minute is preferred without losing or repeating PCM',()=>{
+  const pcm=new Int16Array(65*RECORDING_SAMPLE_RATE).fill(3200);
+  pcm.fill(0,59*RECORDING_SAMPLE_RATE,59.4*RECORDING_SAMPLE_RATE);
+  for(let i=60*RECORDING_SAMPLE_RATE;i<pcm.length;i++)pcm[i]=-i%5000;
+  const chunks:Int16Array[]=[],assembler=new RecordingChunkAssembler();
+  for(let i=0;i<pcm.length;i+=2048)assembler.append(pcm.subarray(i,i+2048),chunk=>chunks.push(chunk));
+  chunks.push(assembler.flush()!);
+  assert.equal(chunks.length,2);
+  assert.ok(chunks[0].length>=59.08*RECORDING_SAMPLE_RATE&&chunks[0].length<=59.32*RECORDING_SAMPLE_RATE);
+  assert.deepEqual(joined(chunks),pcm);
+  assert.equal(assembler.durationSeconds,65);
 });

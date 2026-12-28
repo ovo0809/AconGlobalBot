@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { formatKnowledgePrompt, loadKnowledge, selectKnowledgeSources, validateKnowledgeRefs } from '../lib/knowledge';
+import { formatKnowledgePrompt, loadKnowledge, rankKnowledgeSourcesWithPriority, selectKnowledgeSources, validateKnowledgeRefs } from '../lib/knowledge';
 
 test('colloquial care questions retrieve source content without shared wording or model calls', () => {
   const documents = [{title:'资料甲',path:'knowledge/a.txt',url:'',revision:'v1',reviewStatus:'reference_only' as const,content:'长期护理：核对持续照护需求与既有安排。'}];
@@ -31,6 +31,19 @@ test('bounded aliases distinguish four interview topics and preserve retrieval l
   const sources=selectKnowledgeSources(many,'以后生活不能自理了怎么办');
   assert(sources.length>0&&sources.length<=4);
   assert(Buffer.byteLength(JSON.stringify(sources),'utf8')<=6000);
+});
+
+test('relevant approved material keeps two slots when broad public results would fill the context',()=>{
+  const source=(path:string,excerpt:string)=>({id:path,title:path,path,url:'',revision:'v1',startLine:1,endLine:1,excerpt,reviewStatus:'reference_only' as const});
+  const approved=[
+    source('drive/a/ltc.txt','居家照护询价要核对每周服务总小时数和当地城市。'),
+    source('uploads/b/ltc.txt','整夜照看时要核对护理等级和覆盖时间。'),
+  ];
+  const publicSources=Array.from({length:6},(_,i)=>source(`knowledge/${i}.txt`,`长期照护 请人照看 询价 费用 整夜 小时 项目 ${i}`));
+  const ranked=rankKnowledgeSourcesWithPriority(approved,publicSources,'每天请人来四个小时，跟需要整夜有人照看时该问哪些项目？');
+  assert.deepEqual(new Set(ranked.slice(0,2).map(item=>item.path)),new Set(approved.map(item=>item.path)));
+  assert(ranked.length<=4);
+  assert(Buffer.byteLength(JSON.stringify(ranked),'utf8')<=6000);
 });
 
 async function fixture() {
@@ -288,4 +301,15 @@ test('cold remote retrieval is bounded even when the fetch implementation hangs'
   });
   assert.equal(result.status, 'unavailable');
   assert.ok(Date.now() - started < 1_500, `cold retrieval took ${Date.now() - started}ms`);
+});
+
+test('a long approved transcript must not evict the other relevant care documents before ranking',()=>{
+  const doc=(path:string,content:string)=>({title:'参考',path,url:'',revision:path,content,reviewStatus:'reference_only' as const});
+  const transcript='长期照护 请人照看 询价 费用 整夜 小时 项目。'+'示范记录'.repeat(150);
+  const docs=[doc('uploads/a',Array(5).fill(transcript).join('\n')),doc('drive/b','长期护理机构房型与护理费用'),doc('drive/c','居家照护需核对每周服务总小时数、当地城市。')];
+  const q='长期照护 安排\n每天请人来四个小时，跟需要整夜有人照看时该问哪些项目？';
+  const selected=selectKnowledgeSources(docs,q);
+  const sources=rankKnowledgeSourcesWithPriority(selected,selectKnowledgeSources([doc('knowledge/d',transcript)],q),q);
+  assert.deepEqual(new Set(sources.slice(0,3).map(s=>s.path)),new Set(docs.map(s=>s.path)));
+  assert(Buffer.byteLength(JSON.stringify(sources))<=6000);
 });

@@ -344,6 +344,10 @@ function terms(value: string, excerpt?: string): Set<string> {
 // titles and paths alone cannot provide that semantic evidence.
 const INTERVIEW_TOPIC_ALIASES = [
   {
+    question: /(?:请人|照护|居家|上门|整夜).{0,32}(?:小时|夜班|时长|询价|预算|费用)|(?:小时|夜班).{0,24}(?:照护|照看)/,
+    source: /(?:居家|上门|请人|护工).{0,42}(?:小时|夜班|时长|计费)/,
+  },
+  {
     question: /人寿|寿险|life insurance|(?:我|我们).{0,6}(?:不在了|去世|身故)|(?:passed away|if i die)/i,
     source: /人寿|寿险|life insurance/i,
   },
@@ -356,7 +360,7 @@ const INTERVIEW_TOPIC_ALIASES = [
     source: /年金|退休收入|annuit(?:y|ies)|retirement income/i,
   },
   {
-    question: /长期护理|长期照护|長期護理|長期照護|(?:不能|无法|失去|喪失|無法).{0,4}自理|long[ -]term care|(?:cannot|can['’]t|unable to).{0,8}care for (?:myself|yourself|themselves)/i,
+    question: /长期护理|长期照护|長期護理|長期照護|(?:不能|无法|失去|喪失|無法).{0,4}自理|(?:请人|护工|居家).{0,32}(?:照护|照看|护理|看护)|long[ -]term care|(?:cannot|can['’]t|unable to).{0,8}care for (?:myself|yourself|themselves)/i,
     source: /长期护理|长期照护|長期護理|長期照護|long[ -]term care/i,
   },
 ];
@@ -392,7 +396,7 @@ function chunks(document: KnowledgeDocument): KnowledgeSource[] {
 }
 
 export function selectKnowledgeSources(documents: KnowledgeDocument[], query: string): KnowledgeSource[] {
-  return rankKnowledgeSources(documents.flatMap(chunks),query);
+  return rankKnowledgeSourcesWithPriority(documents.flatMap(chunks),[],query);
 }
 
 function sourceTerms({title, path, excerpt}: KnowledgeSource) {
@@ -429,18 +433,44 @@ function searchSnapshot(snapshot: KnowledgeSnapshot, query: string) {
 }
 
 export function rankKnowledgeSources(sources: KnowledgeSource[], query: string): KnowledgeSource[] {
+  return fitSources(scoreSources(sources,query));
+}
+
+/** Keep a small lane for approved case/organization material before adding
+ * public repository results. Every reserved source still has to match the
+ * customer's query; priority never turns an unrelated document into a hit. */
+export function rankKnowledgeSourcesWithPriority(primary: KnowledgeSource[], secondary: KnowledgeSource[], query: string): KnowledgeSource[] {
+  const preferred = scoreSources(primary, query);
+  const reserved:typeof preferred=[];
+  const distinctPaths=new Set<string>();
+  for(const candidate of preferred){
+    if(distinctPaths.has(candidate.source.path))continue;
+    reserved.push(candidate);distinctPaths.add(candidate.source.path);
+    if(reserved.length===MAX_SOURCES-1)break;
+  }
+  const chosen=new Set(reserved.map(row=>row.source.id));
+  const remaining=scoreSources([...primary.filter(source=>!chosen.has(source.id)),...secondary],query);
+  return fitSources([...reserved, ...remaining]);
+}
+
+function scoreSources(sources: KnowledgeSource[], query: string): {source:KnowledgeSource;score:number}[] {
   const keys = terms(query);
   if (!keys.size) return [];
-  return topSources(sources.map(source => {
+  return sources.map(source => {
     const body = sourceTerms(source);
     let score = 0;
     for (const term of keys) if (body.has(term)) score += weight(term);
     return {source, score};
-  }).filter(row => row.score > 0));
+  }).filter(row => row.score > 0)
+    .sort((a,b) => b.score - a.score || a.source.path.localeCompare(b.source.path) || a.source.startLine - b.source.startLine);
 }
 
 function topSources(ranked: {source: KnowledgeSource; score: number}[]) {
   ranked.sort((a,b) => b.score - a.score || a.source.path.localeCompare(b.source.path) || a.source.startLine - b.source.startLine);
+  return fitSources(ranked);
+}
+
+function fitSources(ranked: {source: KnowledgeSource; score: number}[]) {
   const selected: KnowledgeSource[] = [];
   // Charge brackets and commas once. JSON escaping also counts toward the UTF-8 limit.
   let remaining = MAX_CONTEXT_BYTES - 2;

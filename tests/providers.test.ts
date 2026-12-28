@@ -212,6 +212,44 @@ test('final extraction retries one strict validation failure without exposing re
   assert.equal(getUsageSummary('org-demo','case-4',true).records.length,2);
 });
 
+test('final extraction retries truncated structured JSON as output_shape and revalidates the fresh result',async t=>{
+  const keys=['LLM_PROVIDER','OPENAI_API_KEY','OPENAI_MODEL'];const before=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+  t.after(()=>{for(const k of keys){if(before[k]===undefined)delete process.env[k];else process.env[k]=before[k];}});
+  process.env.LLM_PROVIDER='openai';process.env.OPENAI_API_KEY='synthetic-key';process.env.OPENAI_MODEL='gpt-6-luna';
+  const source={...messages[0],caseId:'case-8',text:'年收入 80000 美元。'};
+  const input={usageContext:{caseId:source.caseId},entry:'life' as const,messages:[source],facts:[]};
+  const snapshot=structuredClone(input);
+  const network=t.mock.method(globalThis,'fetch',async (_url:unknown,options:RequestInit)=>{
+    const request=JSON.parse(String(options.body));
+    const text=network.mock.callCount()===0
+      ? '{"reply":"访谈已保存。","facts":['
+      : JSON.stringify({reply:'访谈已保存。',knowledgeRefs:[],facts:[{key:'income',value:80000,currency:'USD',period:'year',factStatus:'reported_unverified',sourceMessageIds:['m1']}]});
+    if(network.mock.callCount()===1){
+      const correction=String(request.input[0].content).split('STRICT_VALIDATION_RETRY:')[1];
+      assert.match(correction,/output_shape/);
+      assert.doesNotMatch(correction,/80000|年收入|m1/);
+    }
+    return new Response(JSON.stringify({id:`shape-${network.mock.callCount()}`,usage:syntheticUsage,status:'completed',output:[{type:'message',content:[{type:'output_text',text}]}]}));
+  });
+  const result=await interviewWithProvider(input,true);
+  assert.equal(result?.facts[0].value,80000);
+  assert.deepEqual(input,snapshot,'provider validation must not mutate the saved conversation');
+  assert.equal(network.mock.callCount(),2);
+});
+
+test('two truncated final extraction responses fail as output_shape without mutating the conversation',async t=>{
+  const keys=['LLM_PROVIDER','OPENAI_API_KEY','OPENAI_MODEL'];const before=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+  t.after(()=>{for(const k of keys){if(before[k]===undefined)delete process.env[k];else process.env[k]=before[k];}});
+  process.env.LLM_PROVIDER='openai';process.env.OPENAI_API_KEY='synthetic-key';process.env.OPENAI_MODEL='gpt-6-luna';
+  const source={...messages[0],caseId:'case-9',text:'年收入 80000 美元。'};
+  const input={usageContext:{caseId:source.caseId},entry:'life' as const,messages:[source],facts:[]};
+  const snapshot=structuredClone(input);
+  const network=t.mock.method(globalThis,'fetch',async()=>new Response(JSON.stringify({usage:syntheticUsage,status:'completed',output:[{type:'message',content:[{type:'output_text',text:'{"reply":"访谈已保存。"'}]}]})));
+  await assert.rejects(()=>interviewWithProvider(input,true),(error:unknown)=>error instanceof ProviderExtractionValidationError&&error.category==='output_shape');
+  assert.equal(network.mock.callCount(),2);
+  assert.deepEqual(input,snapshot,'failed extraction must leave the saved conversation unchanged');
+});
+
 test('final extraction retries at most once and charges both invalid responses',async t=>{
   const keys=['LLM_PROVIDER','OPENAI_API_KEY','OPENAI_MODEL'];const before=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
   t.after(()=>{for(const k of keys){if(before[k]===undefined)delete process.env[k];else process.env[k]=before[k];}});

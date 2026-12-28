@@ -79,6 +79,24 @@ test('research: amount follow-up asks one missing dimension, not value plus curr
   assert.doesNotMatch(question, /每月|每年|多少/);
 });
 
+test('research: a budget amount with currency asks only for its period', () => {
+  const data = input([message('a', 'user', '我的预算是 300 美元')], [], 'ltc');
+  const question = buildInterviewContext(data).missingPriorityItems.find(item => item.key === 'budget')?.question ?? '';
+  assert.match(question, /每月还是每年/);
+  assert.doesNotMatch(question, /多少|币种/);
+  assert.equal(buildInterviewContext(data).transcriptMemory.find(item => item.key === 'budget')?.status, 'partial');
+});
+
+test('research: declining budget defers it and continues to the next useful topic', () => {
+  const data = input([message('q', 'assistant', INTERVIEW_QUESTIONS.budget), message('a', 'user', '我不想说预算')], [], 'ltc');
+  const context = buildInterviewContext(data);
+  assert.equal(context.transcriptMemory.find(item => item.key === 'budget')?.status, 'declined');
+  assert(context.conversationPlan.deferredTopics.includes('budget'));
+  assert.notEqual(nextInterviewTurn(data).targetKey, 'budget');
+  assert.match(nextInterviewTurn(data).reply, /预算这项先跳过/);
+  assert.match(nextInterviewTurn(data).reply, /最想先解决什么/);
+});
+
 test('research: a new explicit answer after refusal is reusable without cross-field suppression', () => {
   const data = input([message('q', 'assistant', INTERVIEW_QUESTIONS.budget), message('a', 'user', '不想说'), message('b', 'user', '我现在愿意说明，预算500美元每月。')]);
   const context = buildInterviewContext(data);

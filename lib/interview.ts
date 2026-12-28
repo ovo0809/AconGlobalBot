@@ -1,5 +1,6 @@
 import { messageSource, type Case, type Category, type Message, type ProfileField } from './domain';
 import type { UsageContext } from './ai-usage';
+import { customerQuestion } from './interview-answer';
 import { formatKnowledgePrompt, validateKnowledgeRefs, type KnowledgeContext } from './knowledge';
 import { factLabels } from './report-labels';
 
@@ -37,6 +38,7 @@ export const INTERVIEW_CONVERSATION_RULES = [
   '先了解目标、用钱时间和应急安排，不从产品清单倒推问题。已说清退休时间、备用资金或照护地点就复用；只有对应缺口确实影响客户目标才问。客户说的收益数字含义不清时，可问“您指的是随时能用的钱，还是将来的收入安排？”不要让客户解释 PIV、MVA 等专业术语。',
   '照护先理解客户想在哪里生活和由谁协助，已有保险但责任未知时留给顾问核对，不继续盘问未知条款。营销奖励、收入计算价值、旧版宣传和其他案例不等于客户可支用现金或本人的保障；税务、具体给付和保证条件交给顾问核实，不自动采用研究资料为已批准知识。',
   '听不清时说明自己没听清哪一小段，不笼统责怪客户；“谢谢”“再见”“先到这里”“还有多少问题”要先回应其意图，不能当成收入、债务等事实，更不能忽略后机械问下一题。',
+  '同一轮客户既提供信息又提出问题时，保存明确陈述，先回答问题，再视需要只问一个仍缺的关键点。问题和假设不作为事实。只把实际支持回答的已复核片段记入 knowledgeRefs；没有依据时说明边界，留给顾问确认，不编造报价、给付或保障。',
   '客户问为什么要问当前问题时，只简短说明这项信息如何帮助顾问理解其目标，允许不知道、不愿提供或跳过，不追加新问题。客户要求顾问或人工时，提示点击现有“结束对话”并交还设备；帮助、解释或交还顾问的意图不是客户的财务目标，不得提取为事实。不要自动结束、承诺回拨或创建不存在的服务。',
   '目标、相关现状和主要限制已清楚，或剩余项目未知／拒答／已补问过，就简短总结已知与待核对内容，邀请客户补充或点击结束交还顾问。结束不代表全部资料齐全；不要新增产品建议，不在总结后再顺带开新题。客户想停止时立即停止提问，提示结束按钮，不宣称系统已经关闭音频或生成报告。',
   '示例：客户说“想明年开始准备长期照护，希望在家，不想拖累孩子，已有保险但不知道包不包”。可回应“您更在意留在熟悉的家里，也希望减轻孩子的负担。除了这份待核对的保险，您还有其他照护安排吗？”不要再问目标、开始时间、地点、担忧或保险是否含照护；示例不能当作本客户事实。',
@@ -241,7 +243,7 @@ type TranscriptMemoryItem = InterviewContext['transcriptMemory'][number];
 const memoryAnchorPattern: Record<InterviewFactKey, RegExp> = {
   goal: /目标|最在意|最想|希望|想要|主要想|先解决|(?:我|我们|这次)想|(?:怕|担心).{0,16}(?:不在了|去世|身故)/i,
   horizon: /明年|今年|后年|年内|个月后|年后|什么时候|何时|开始安排|开始准备|时间/i,
-  dependents: /孩子|子女|父母|配偶|家人|家庭责任|依赖|负担|照顾谁/i,
+  dependents: /孩子|子女|父母|配偶|家人|家庭责任|依赖|负担|照顾谁|供养|抚养|赡养|受养人/i,
   state: /居住|住在|所在州|哪个州|哪一州/i,
   employment: /工作|职业|就业|雇主|上班|自雇/i,
   income: /收入|工资|薪资|薪水/i,
@@ -253,28 +255,28 @@ const memoryAnchorPattern: Record<InterviewFactKey, RegExp> = {
   existing_di: /伤残|失能|收入中断|收入保障|disability/i,
   existing_ltc: /长期照护|长期护理|照护安排|护理安排|long.?term care/i,
   budget: /预算|愿意留出|愿意投入|能负担/i,
-  liquidity: /流动性|随时取用|取用资金|随时用钱|这笔钱.{0,16}(应急|备用)|近期.{0,12}用钱/i,
+  liquidity: /流动性|随时(?:能|可)?取(?:用)?|取用资金|随时用钱|不能拿来(?:买|支付)|这笔钱.{0,16}(应急|备用)|近期.{0,12}用钱/i,
   retirement: /退休/i,
   care: /照顾|照护|护理|养老院|留在家里|在家养老|家人.{0,4}协助|专业(?:护理)?人员|护理机构|照护机构|(?:希望|想|打算|计划|最好).{0,8}在家/i,
 };
 
 const memoryAnsweredPattern: Record<InterviewFactKey, RegExp> = {
   goal: /(我|我们|这次).{0,4}(想|希望|最在意|主要想)|目标是|先解决|(?:怕|担心).{0,16}(?:不在了|去世|身故)/i,
-  horizon: /(明年|今年|后年|年内|\d+\s*(?:个)?月后|\d+\s*年后).{0,8}(开始|安排|准备)?|(?:开始|安排|准备).{0,8}(明年|今年|后年|年内)/i,
-  dependents: /(孩子|子女|父母|配偶|家人).{0,12}(依赖|需要|照顾|承担|负担)|不想让.{0,10}(孩子|家人).{0,8}(承担|负担)/i,
+  horizon: /(明年|今年|后年|年内|\d+\s*(?:个)?月后|\d+\s*年后).{0,10}(开始|安排|准备)|(?:开始|安排|准备).{0,10}(明年|今年|后年|年内|\d{4}\s*年)/i,
+  dependents: /(孩子|子女|父母|配偶|家人|受养人).{0,12}(依赖|需要(?:我)?(?:长期)?供养|由我供养|照顾|承担|负担)|(?:没有|无).{0,12}(?:需要(?:我)?(?:长期)?供养|受养人)|(?:供养|抚养|赡养).{0,8}(?:孩子|子女|父母|配偶|家人|人)/i,
   state: /(住在|居住在|所在州是).{0,12}/i,
   employment: /(从事|做|工作是|职业是|自雇|上班).{0,14}|收入.{0,4}(稳定|不稳定)/i,
   income: /(收入|工资|薪资|薪水).{0,12}\d|\d.{0,8}(收入|工资|薪资|薪水)/i,
   expenses: /(支出|开销|生活费|花费).{0,12}\d|\d.{0,8}(支出|开销|生活费)/i,
   debt: /(有|没有|目前).{0,8}(债务|房贷|车贷|贷款|欠款)|(?:债务|房贷|车贷|贷款|欠款).{0,12}\d/i,
-  reserve: /(紧急储备|应急储备|紧急储蓄|应急储蓄|备用金|应急资金).{0,12}(\d|有|没有)/i,
+  reserve: /(紧急储备|应急储备|紧急储蓄|应急储蓄|备用金|应急资金).{0,12}(\d|有|没有)|\d.{0,8}(紧急储备|应急储备|紧急储蓄|应急储蓄|备用金|应急资金)/i,
   assets: /(资产|存款|投资账户|可支配资金).{0,12}(\d|有|没有)/i,
-  existing_life: /(有|没有|已有|公司提供).{0,8}(人寿|寿险)|(?:人寿|寿险).{0,8}(有|没有|已有|还在)/i,
-  existing_di: /(有|没有|已有|已经有|公司提供).{0,8}(伤残|失能|收入中断|收入保障)|(?:伤残|失能|收入中断|收入保障).{0,8}(?:保险|保障).{0,5}(?:我)?(?:有|没有|已有|还在)/i,
+  existing_life: /(有|没有|已有|公司提供|雇主.{0,6}(?:提供|买|配)).{0,8}(人寿|寿险)|(?:人寿|寿险).{0,8}(有|没有|已有|还在)/i,
+  existing_di: /(有|没有|已有|已经有|公司提供|雇主.{0,6}(?:提供|买|配)).{0,8}(伤残|失能|收入中断|收入保障)|(?:伤残|失能|收入中断|收入保障).{0,8}(?:保险|保障).{0,5}(?:我)?(?:有|没有|已有|还在)/i,
   existing_ltc: /(有|没有|已有|已经有|公司提供).{0,8}(长期照护|长期护理)|(?:长期照护|长期护理).{0,8}(?:保险|保障).{0,5}(?:我)?(?:有|没有|已有|还在)/i,
   budget: /(预算|愿意留出|愿意投入|能负担).{0,12}(\d|没有|暂不)/i,
-  liquidity: /(需要|希望|要).{0,10}(随时取用|流动性|随时用钱)|(?:随时取用|流动性).{0,10}(需要|要求)|这笔钱.{0,16}(?:留|用于|用来).{0,10}(?:应急|备用)|近期.{0,8}(?:需要|不需要)用钱/i,
-  retirement: /(计划|准备|希望).{0,10}退休|退休.{0,10}(收入|时间|来源|安排|账户|\d)/i,
+  liquidity: /(需要|希望|要|得).{0,10}(随时(?:能|可)?取(?:用)?|流动性|随时用钱)|(?:随时(?:能|可)?取(?:用)?|流动性).{0,10}(需要|要求)|这笔钱.{0,16}(?:留|用于|用来|不能拿来).{0,10}(?:应急|备用|买|支付)|近期.{0,8}(?:需要|不需要)用钱/i,
+  retirement: /(计划|准备|希望|打算).{0,10}退休|退休.{0,10}(收入|时间|来源|安排|账户|社安|社保|养老金|\d)/i,
   care: /(希望|想|打算|计划|最好).{0,16}(留在家里|在家(?:里)?|回国养老|在家养老|养老院|由家人|家人.{0,4}协助|专业(?:护理)?人员|护理机构|照护机构)|(?:留在家里|在家(?:里)?).{0,8}(?:接受)?(?:照顾|照护|养老|由家人协助)|(?:在家养老|养老院|由家人|家人.{0,4}协助|专业(?:护理)?人员|护理机构|照护机构)/i,
 };
 
@@ -623,7 +625,7 @@ function sourceIncludesExactString(value: string, sources: Message[]): boolean {
 const factAnchorPattern: Record<InterviewFactKey, RegExp> = {
   goal: /目标|想要|希望解决|最在意|目的/i,
   horizon: /时间|时候|何时|开始安排|明年|今年|年内/i,
-  dependents: /家人|家庭责任|孩子|子女|父母|配偶|依赖/i,
+  dependents: /家人|家庭责任|孩子|子女|父母|配偶|依赖|供养|抚养|赡养|受养人/i,
   state: /居住|住在|州|state/i,
   employment: /工作|职业|就业|雇主|上班|自雇/i,
   income: /收入|工资|薪资|薪水|earnings|salary/i,
@@ -635,7 +637,7 @@ const factAnchorPattern: Record<InterviewFactKey, RegExp> = {
   existing_di: /伤残|收入中断|收入保障|失能|disability/i,
   existing_ltc: /长期照护|长期护理|照护保险|护理保险|照护安排|护理安排|long.?term care/i,
   budget: /预算|保费|愿意.{0,8}(?:花|付|投入)|budget/i,
-  liquidity: /流动性|随时取用|取钱|提款|变现|liquidity/i,
+  liquidity: /流动性|随时(?:能|可)?取(?:用)?|取钱|提款|变现|不能拿来(?:买|支付)|liquidity/i,
   retirement: /退休|养老金|社保|401\s*\(?k\)?|\bira\b|retirement/i,
   care: /照顾|照护|护理|养老安排|care/i,
 };
@@ -660,7 +662,11 @@ function semanticClauses(text: string): Array<{ text: string; keys: InterviewFac
     for (const part of sentence.split(/[，,]+/).map((item) => item.trim()).filter(Boolean)) {
       const keys = anchoredKeys(part);
       const sharedBalanceCandidate = /^(?:(?:两者|二者|两项|以上金额))?(?:都|均)(?:是|为)?当前余额$/i.test(part);
-      if (current && (keys.length || sharedBalanceCandidate)) {
+      const currentKeys = anchoredKeys(current);
+      const distinctAmountOwner = currentKeys.some((key) => AMOUNT_KEYS.has(key))
+        && /^(?:我个人|本人|先生|丈夫|妻子|太太|配偶|伴侣|家人|父母|子女).{0,12}\d/.test(part);
+      const exclusionContinuation = /(?:不包括|不含|除外)[^，,]*$/i.test(current);
+      if (current && !exclusionContinuation && (keys.length || sharedBalanceCandidate || distinctAmountOwner)) {
         sentenceClauses.push({ text: current, keys: anchoredKeys(current) });
         current = part;
       } else {
@@ -694,7 +700,7 @@ function clausesForKey(key: InterviewFactKey, text: string): string[] {
 
 function sourceIncludesExactNumber(key: InterviewFactKey, value: number, sources: Message[]): boolean {
   const clauses = sources.flatMap((message) => clausesForKey(key, message.text));
-  const numericClauses = clauses.map((text) => exactNumberTokens(text)).filter((numbers): numbers is number[] => numbers !== null && numbers.length > 0);
+  const numericClauses = clauses.map((text) => keyedNumberTokens(key, text)).filter((numbers): numbers is number[] => numbers !== null && numbers.length > 0);
   return numericClauses.some((numbers) => numbers.length === 1 && numbers[0] === value)
     && numericClauses.every((numbers) => numbers.length === 1 && numbers[0] === value);
 }
@@ -719,6 +725,19 @@ function exactNumberTokens(text: string): number[] | null {
   return (normalized.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
 }
 
+/** Stock-like balances may be stated with a Chinese magnitude; recurring cash flow stays strict. */
+function keyedNumberTokens(key: InterviewFactKey, text: string): number[] | null {
+  const plain = exactNumberTokens(text);
+  if (plain !== null || !(['debt', 'reserve', 'assets'] as InterviewFactKey[]).includes(key)) return plain;
+  const normalized = text.normalize('NFKC').replace(/(?<=\d),(?=\d)/g, '');
+  if (/[+-]?(?:\d+(?:\.\d+)?|\.\d+)[eE][+-]?\d+/.test(normalized)) return null;
+  const tokens = [...normalized.matchAll(/(-?\d+(?:\.\d+)?)\s*(万|千|百|亿)(?![万千百亿])/g)];
+  const stripped = normalized.replace(/-?\d+(?:\.\d+)?\s*(?:万|千|百|亿)/g, '');
+  if (!tokens.length || /[万千百亿]/.test(stripped) || /-?\d+(?:\.\d+)?/.test(stripped)) return null;
+  const factor: Record<string, number> = { 百: 100, 千: 1_000, 万: 10_000, 亿: 100_000_000 };
+  return tokens.map((match) => Number(match[1]) * factor[match[2]]);
+}
+
 function detectedCurrencies(text: string): typeof CURRENCIES[number][] {
   const normalized = text.normalize('NFKC');
   return CURRENCIES.filter((currency) => currencyPattern[currency].test(normalized));
@@ -729,12 +748,20 @@ function detectedPeriods(text: string): typeof PERIODS[number][] {
   return PERIODS.filter((period) => periodPattern[period].test(normalized));
 }
 
+function keyedPeriods(key: InterviewFactKey, text: string): typeof PERIODS[number][] {
+  const periods = detectedPeriods(text);
+  const usesChineseMagnitude = exactNumberTokens(text) === null && keyedNumberTokens(key, text) !== null;
+  if (!periods.length && usesChineseMagnitude && /(?:有|现有|还有|余额|可支配|存有|持有)/.test(text)
+      && !/(?:每周|每季|每年|每月|每天|定期|还款|偿还|存入|投入)/.test(text)) return ['once'];
+  return periods;
+}
+
 function sourceSupportsExactKeyedAmount(key: InterviewFactKey, value: number, currency: typeof CURRENCIES[number], period: typeof PERIODS[number], sources: Message[]): boolean {
-  const numericClauses = sources.flatMap((message) => clausesForKey(key, message.text)).filter((text) => (exactNumberTokens(text)?.length ?? 0) > 0);
+  const numericClauses = sources.flatMap((message) => clausesForKey(key, message.text)).filter((text) => (keyedNumberTokens(key, text)?.length ?? 0) > 0);
   const matches = (text: string) => {
-    const numbers = exactNumberTokens(text);
+    const numbers = keyedNumberTokens(key, text);
     const currencies = detectedCurrencies(text);
-    const periods = detectedPeriods(text);
+    const periods = keyedPeriods(key, text);
     return numbers?.length === 1 && numbers[0] === value && currencies.length === 1 && currencies[0] === currency && periods.length === 1 && periods[0] === period;
   };
   return numericClauses.some(matches) && numericClauses.every(matches);
@@ -793,11 +820,12 @@ export function parseGroundedAnswer(key: string, text: string, messageId: string
   }
   if (!AMOUNT_KEYS.has(key as InterviewFactKey)) return base;
 
-  const amountClauses = clausesForKey(key as InterviewFactKey, normalizedText).filter((clause) => (exactNumberTokens(clause)?.length ?? 0) > 0);
+  const amountKey = key as InterviewFactKey;
+  const amountClauses = clausesForKey(amountKey, normalizedText).filter((clause) => (keyedNumberTokens(amountKey, clause)?.length ?? 0) > 0);
   if (amountClauses.length !== 1) return null;
-  const numbers = exactNumberTokens(amountClauses[0]);
+  const numbers = keyedNumberTokens(amountKey, amountClauses[0]);
   const currencies = detectedCurrencies(amountClauses[0]);
-  const periods = detectedPeriods(amountClauses[0]);
+  const periods = keyedPeriods(amountKey, amountClauses[0]);
   if (numbers?.length !== 1 || numbers[0] < 0 || currencies.length !== 1 || periods.length !== 1) return null;
   const value = numbers[0];
   const currency = currencies[0];
@@ -810,7 +838,7 @@ export function collectMockFacts(message: Message, currentKey: string | null, ex
   if (message.role !== 'user' || !message.final || messageSource(message) === 'advisor' || pureInterviewControlKind(message.text)) return [];
   const candidates: ProfileField[] = [];
   // Preserve sentence punctuation long enough to exclude customer questions.
-  const statements = (message.text.match(/[^。！？!?；;\n]+[。！？!?；;\n]?/g) ?? []).filter(sentence => !/[？?]/.test(sentence));
+  const statements = (message.text.match(/[^。！？!?；;\n]+[。！？!?；;\n]?/g) ?? []).filter(sentence => !customerQuestion(sentence)&&!/[？?]/.test(sentence));
   const clauses = statements.flatMap(sentence => semanticClauses(sentence));
   const correctionKeys = new Set(statements.filter(sentence => /(更正|正确|确认|应为|改为)/.test(sentence)).flatMap(sentence => {
     const keys = [...new Set(semanticClauses(sentence).flatMap(clause => clause.keys))];
@@ -834,7 +862,10 @@ export function collectMockFacts(message: Message, currentKey: string | null, ex
       // A preference such as "我希望回国养老" is a care answer, not a second goal.
       if (key === 'goal' && !/目标|最在意|最想|这次|先解决/.test(text)
         && FACT_KEYS.some(other => other !== 'goal' && memoryAnchorPattern[other].test(text) && memoryAnsweredPattern[other].test(text))) return false;
-      if (key === 'dependents' && /由家人|家人.{0,4}(?:照顾我|照護我|照护我|协助)/.test(text)) return false;
+      if (key === 'dependents' && /(?:由家人|家人.{0,4}(?:照顾我|照護我|照护我|协助)|(?:孩子|子女|父母|配偶|家人).{0,8}来(?:照顾|照護|照护)我)/.test(text)) return false;
+      // Asset exclusions mentioning a retirement account describe asset scope, not a new retirement plan.
+      if (key === 'retirement' && (/不包括|不含|除外/.test(text)
+        || /房贷|债务|紧急储备|应急储备|备用金|可支配资产/.test(text))) return false;
       return (memoryAnchorPattern[key].test(text) || keys.includes(key))
         && (memoryAnsweredPattern[key].test(text) || UNKNOWN_EVIDENCE_PATTERN.test(text) || DECLINED_EVIDENCE_PATTERN.test(text));
     });
@@ -849,10 +880,12 @@ export function collectMockFacts(message: Message, currentKey: string | null, ex
       if (fact) candidates.push(fact);
     }
   }
-  if (currentKey && !candidates.some(fact => fact.key === currentKey) && !/[？?]/.test(message.text)) {
+  if (currentKey && !candidates.some(fact => fact.key === currentKey) && !customerQuestion(message.text) && !/[？?]/.test(message.text)) {
     const namedKeys = new Set(clauses.flatMap(clause => clause.keys));
     // The asked question may bind a bare response, but not a different named field.
-    if (!namedKeys.size || namedKeys.has(currentKey as InterviewFactKey) || currentKey === 'goal') {
+    const initialGoal = currentKey === 'goal' && !existing.some(fact => fact.key === 'goal')
+      && /希望|想要|我想|想为|想给|目标|准备保障|担心|打算/.test(message.text);
+    if (!namedKeys.size || namedKeys.has(currentKey as InterviewFactKey) || initialGoal) {
       const fact = parseGroundedAnswer(currentKey, message.text, message.id);
       if (fact) candidates.push(fact);
     }

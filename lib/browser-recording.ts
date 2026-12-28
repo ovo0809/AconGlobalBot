@@ -35,13 +35,13 @@ async function responseJson(response:Response){
   return data;
 }
 
-export async function loadRecording(caseId:string):Promise<RecordingDetail>{
-  const response=await fetch(`/api/recording?caseId=${encodeURIComponent(caseId)}`,{cache:'no-store',credentials:'same-origin'});
+export async function loadRecording(caseId:string,signal?:AbortSignal):Promise<RecordingDetail>{
+  const response=await fetch(`/api/recording?caseId=${encodeURIComponent(caseId)}&progress=1`,{cache:'no-store',credentials:'same-origin',signal});
   return responseJson(response);
 }
 
 export async function controlRecording(csrf:string,body:Record<string,unknown>):Promise<RecordingControlResult>{
-  const response=await fetch('/api/recording',{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)});
+  const response=await fetch(body.action==='confirm'?'/api/recording?progress=1':'/api/recording',{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)});
   return responseJson(response);
 }
 
@@ -75,7 +75,27 @@ export class StreamingPcm16Resampler {
   }
 }
 
-/** Fixed-size chunker with a bounded 2-hour sample budget. */
+// Prefer a pause near the minute mark. Keep every sample, including the pause.
+// Quiet input alone (or uninterrupted speech) is not a reason to shorten a chunk.
+function recordingBoundary(samples:Int16Array){
+  const frame=RECORDING_SAMPLE_RATE/50; // 20 ms
+  const limit=samples.length-2*RECORDING_SAMPLE_RATE;
+  let run=0;
+  for(let end=samples.length;end>limit;end-=frame){
+    let power=0;
+    for(let i=end-frame;i<end;i++)power+=samples[i]*samples[i];
+    if(power<=frame*180*180){
+      run++;
+      if(run>=10){
+        if(end+9*frame===samples.length)return samples.length;
+        return end+4*frame;
+      }
+    }else run=0;
+  }
+  return samples.length;
+}
+
+/** Chunks of up to 60 seconds with a bounded 2-hour sample budget. */
 export class RecordingChunkAssembler {
   readonly chunkSamples=RECORDING_SAMPLE_RATE*RECORDING_CHUNK_SECONDS;
   readonly maxSamples=RECORDING_SAMPLE_RATE*RECORDING_MAX_SECONDS;
@@ -93,7 +113,14 @@ export class RecordingChunkAssembler {
       const size=Math.min(allowed-cursor,this.chunkSamples-this.offset);
       this.buffer.set(samples.subarray(cursor,cursor+size),this.offset);
       this.offset+=size;this.accepted+=size;cursor+=size;
-      if(this.offset===this.chunkSamples){onChunk(this.buffer);this.buffer=new Int16Array(this.chunkSamples);this.offset=0;}
+      if(this.offset===this.chunkSamples){
+        const full=this.buffer;
+        const cut=this.accepted===this.maxSamples?full.length:recordingBoundary(full);
+        this.buffer=new Int16Array(this.chunkSamples);
+        this.buffer.set(full.subarray(cut));
+        this.offset=full.length-cut;
+        onChunk(full.subarray(0,cut));
+      }
     }
     return {accepted:allowed,limitReached:this.accepted>=this.maxSamples};
   }
@@ -187,8 +214,10 @@ export class BrowserRecordingClient {
     const receive=(samples:Float32Array)=>{
       if(this.stateValue!=='recording'||!this.resampler)return;
       const pcm=this.resampler.push(samples);
+      const previousSecond=Math.floor(this.assembler.durationSeconds);
       const result=this.assembler.append(pcm,chunk=>this.queueChunk(chunk));
-      this.options.onDuration?.(this.assembler.durationSeconds);
+      // The meter displays whole seconds. Capture and upload still consume every block.
+      if(Math.floor(this.assembler.durationSeconds)!==previousSecond)this.options.onDuration?.(this.assembler.durationSeconds);
       if(result.limitReached&&!this.autoFinishing){this.autoFinishing=true;void this.finish().catch(cause=>this.options.onError?.(safeReason(cause)));}
     };
     try{
@@ -221,7 +250,7 @@ export class BrowserRecordingClient {
 
   private async upload(index:number,wav:Uint8Array){
     if(!this.sessionId||!this.leaseToken)throw new Error('录音上传凭证已失效，请暂停后恢复。');
-    const query=new URLSearchParams({caseId:this.options.caseId,sessionId:this.sessionId,index:String(index)});
+    const query=new URLSearchParams({caseId:this.options.caseId,sessionId:this.sessionId,index:String(index),progress:'1'});
     const body=new Blob([wav.slice().buffer],{type:'audio/wav'});
     const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30_000);
     try{

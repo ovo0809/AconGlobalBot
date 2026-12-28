@@ -30,6 +30,15 @@ function reportFor(record:StubCase) {
   };
 }
 
+function reviewRequestFor(record:StubCase) {
+  const report=reportFor(record);
+  return {
+    id:`review-request-${record.id}`,type:'review_request' as const,caseId:record.id,reportVersion:report.version,
+    snapshotId:report.snapshotId,recipient:'company@example.invalid',status:'dry_run',body:'有一份报告等您批准',
+    attachmentUrl:report.pdfUrl,approvalId:`approval-${record.id}`,attempts:0,error:null,
+  };
+}
+
 function bootstrap(role:Role,activeCase:StubCase|null,records:StubCase[]=cases) {
   return {
     csrf:'test-csrf',mode:'advisor',
@@ -37,7 +46,8 @@ function bootstrap(role:Role,activeCase:StubCase|null,records:StubCase[]=cases) 
       ? {id:'advisor-1',name:'林顾问',email:'advisor1@aeconn.example',role:'advisor',orgId:'org-demo',emailVerified:false}
       : {id:'charles',name:'Charles',email:'charles@aeconn.example',role:'reviewer',orgId:'org-demo',emailVerified:true},
     clients:records.map(clientFor),cases:records,deletedCases:[],activeCase,
-    messages:[],facts:[],reports:activeCase?[reportFor(activeCase)]:[],notifications:[],reviews:[],
+    messages:[],facts:[],reports:activeCase?[reportFor(activeCase)]:[],
+    notifications:activeCase?.status==='pending_review'?[reviewRequestFor(activeCase)]:[],reviews:[],
     capabilities:{analysis:'mock（模拟分析）',interview:'模拟访谈',voice:'实时语音未配置',voiceConfigured:false,mail:'dry-run（未发送）'},demo:true,
   };
 }
@@ -140,22 +150,22 @@ test('报告长标题与复核操作在桌面和手机可读可达，提交保�
     await page.getByRole('link',{name:'预览 PDF'}).scrollIntoViewIfNeeded();
     await expect(page.getByRole('link',{name:'预览 PDF'})).toBeInViewport();
     await page.screenshot({path:join(screenshots,`report-${viewport.width}.png`)});
-    const reason=page.getByLabel('复核理由／备注');
-    const confirm=page.getByRole('button',{name:'确认复核',exact:true});
-    await expect(confirm).toBeDisabled();
-    await reason.fill('合成界面验证：保留现有复核动作与理由。');
-    await confirm.scrollIntoViewIfNeeded();
-    await expect(confirm).toBeEnabled();await expect(confirm).toBeInViewport();
-    for(const name of ['退回补问','记录修改','确认复核']){
+    const approve=page.getByRole('button',{name:'批准这份报告',exact:true});
+    await expect(approve).toBeEnabled();await expect(page.getByText('我已核对这份报告，同意批准',{exact:true})).toBeVisible();
+    await page.getByRole('button',{name:'退回补充',exact:true}).click();
+    const reason=page.getByLabel('哪一项需要补充？');
+    const returnButton=page.getByRole('button',{name:'确认退回',exact:true});
+    await expect(returnButton).toBeDisabled();await reason.fill('请补充预算周期。');await expect(returnButton).toBeEnabled();
+    for(const name of ['批准这份报告','退回补充','确认退回']){
       const box=await page.getByRole('button',{name,exact:true}).boundingBox();
       expect(box).not.toBeNull();expect(box!.x).toBeGreaterThanOrEqual(0);
       expect(box!.x+box!.width).toBeLessThanOrEqual(viewport.width+1);
     }
     await page.screenshot({path:join(screenshots,`review-${viewport.width}.png`)});
   }
-  await page.getByRole('button',{name:'确认复核',exact:true}).click();
+  await page.getByRole('button',{name:'批准这份报告',exact:true}).click();
   await expect.poll(()=>submissions.length).toBe(1);
-  expect(submissions[0]).toMatchObject({action:'review',caseId:record.id,decision:'approved',reason:'合成界面验证：保留现有复核动作与理由。'});
+  expect(submissions[0]).toEqual({action:'review',caseId:record.id,version:1,snapshotId:`snapshot-${record.id}`,decision:'approved'});
 });
 
 function deferred() {
@@ -182,15 +192,14 @@ test('顾问的客户与复核是不同列表，复核范围保留已交接历�
   await expect(caseList(page).getByText('待复核客户',{exact:true})).toBeVisible();
   await expect(caseList(page).getByRole('button')).toHaveCount(1);
   await expect(page.getByRole('heading',{name:'待复核客户内部报告'})).toBeVisible();
-  const submitted=page.getByRole('button',{name:'已提交，等待 Charles 复核',exact:true});
-  await expect(submitted).toBeVisible();
-  await expect(submitted).toBeDisabled();
+  await expect(page.getByRole('status')).toContainText('已交给 Charles，等待批准');
+  await expect(page.getByRole('status')).toContainText('演示模式，邮件未寄出');
   await expect(page.getByRole('button',{name:'新建客户'})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'新案例',exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'删除当前案例'})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'开始客户访谈'})).toHaveCount(0);
-  await expect(page.getByLabel('复核理由／备注')).toHaveCount(0);
-  await expect(page.getByRole('button',{name:'确认复核'})).toHaveCount(0);
+  await expect(page.getByLabel('哪一项需要补充？')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'批准这份报告'})).toHaveCount(0);
   mkdirSync(validationDir,{recursive:true});
   await page.screenshot({path:join(validationDir,'review-nav-desktop.png'),fullPage:true});
 
@@ -240,13 +249,14 @@ test('移动端进入复核先显示队列；Charles 可切换查看已交接历
   await reviewerPage.setViewportSize({width:390,height:844});
   await stubBootstrap(reviewerPage,'reviewer',cases[2]);
   await reviewerPage.goto('/');
-  await expect(reviewerPage.getByRole('heading',{name:'待我复核'})).toBeVisible();
+  await expect(reviewerPage.getByRole('heading',{name:'等我批准'})).toBeVisible();
   await expect(caseList(reviewerPage).getByText('待复核客户',{exact:true})).toBeVisible();
   await expect(caseList(reviewerPage).getByText('已复核客户',{exact:true})).toHaveCount(0);
   await expect(reviewerPage.getByRole('heading',{name:'已复核客户内部报告'})).toHaveCount(0);
   await caseList(reviewerPage).getByText('待复核客户',{exact:true}).click();
   await expect(reviewerPage.getByRole('heading',{name:'待复核客户内部报告'})).toBeVisible();
-  await expect(reviewerPage.getByLabel('复核理由／备注')).toBeVisible();
+  await expect(reviewerPage.getByRole('button',{name:'批准这份报告'})).toBeVisible();
+  await expect(reviewerPage.getByText('我已核对这份报告，同意批准',{exact:true})).toBeVisible();
   await reviewerPage.getByRole('button',{name:'返回案例列表'}).click();
   await reviewerPage.getByLabel('复核范围').selectOption('all');
   await expect(reviewerPage.getByRole('heading',{name:'已交接案例'})).toBeVisible();

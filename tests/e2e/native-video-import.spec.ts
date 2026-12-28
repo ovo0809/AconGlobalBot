@@ -17,10 +17,12 @@ test('Windows prepares a real oversized synthetic MP4 through isolated upload an
   await expect(page.getByRole('button',{name:'退出'})).toBeVisible();
   const caseId=await page.evaluate(async()=>{
     const boot=await fetch('/api/bootstrap').then(response=>response.json());const caseId='case-6';
-    for(const action of ['generateReport','submitReview']){
-      const response=await fetch('/api/action',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':boot.csrf},body:JSON.stringify({action,caseId})});
-      if(!response.ok)throw new Error((await response.json()).error);
-    }
+    const generated=await fetch('/api/action',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':boot.csrf},body:JSON.stringify({action:'generateReport',caseId})});
+    if(!generated.ok)throw new Error((await generated.json()).error);
+    const current=await fetch(`/api/bootstrap?caseId=${encodeURIComponent(caseId)}`).then(response=>response.json());
+    const report=current.reports.find((item:{version:number})=>item.version===current.activeCase.reportVersion);if(!report)throw new Error('缺少待送审报告');
+    const submitted=await fetch('/api/action',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':boot.csrf},body:JSON.stringify({action:'submitReview',caseId,version:report.version,snapshotId:report.snapshotId})});
+    if(!submitted.ok)throw new Error((await submitted.json()).error);
     return caseId;
   });
   await page.getByRole('button',{name:'退出'}).click();await page.getByLabel('工作邮箱').fill('charles@aeconn.example');await page.getByLabel('密码').fill('AeconnDemo!2026');await page.getByRole('button',{name:'登录工作台'}).click();

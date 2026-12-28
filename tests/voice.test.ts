@@ -35,6 +35,17 @@ function addUsageTestCase(caseId:string){
   db().prepare('INSERT OR IGNORE INTO cases VALUES(?,?,?,?,?)').run(caseId,clientId,'advisor-1',null,pack({id:caseId,clientId,ownerAgentId:'advisor-1'}));
 }
 
+function removeSyntheticUsage(sessionId:string){
+  const ids=(db().prepare('SELECT id FROM ai_usage_calls WHERE session_id=?').all(sessionId) as {id:string}[]).map(row=>row.id);
+  for(const id of ids){
+    db().prepare('DELETE FROM ai_usage_events WHERE call_id=?').run(id);
+    db().prepare('DELETE FROM ai_usage_adjustments WHERE call_id=?').run(id);
+    db().prepare('DELETE FROM ai_usage_completion_receipts WHERE call_id=?').run(id);
+    db().prepare('DELETE FROM ai_usage_reconciliations WHERE call_id=?').run(id);
+    db().prepare('DELETE FROM ai_usage_calls WHERE id=?').run(id);
+  }
+}
+
 function waitUntil(check: () => boolean, timeoutMs = 2_000) {
   return new Promise<void>((resolve, reject) => {
     const started = Date.now();
@@ -176,10 +187,11 @@ test('voice relay locks setup, persists final turns, forwards audio, and drains 
   assert(browserEvents.some((event) => event.includes('不允许修改实时服务配置')));
 
   const upstreamSocket = [...upstream.clients][0];
-  upstreamSocket.send(JSON.stringify({serverContent:{inputTranscription:{text:'我的收入'},outputTranscription:{text:'谢谢，'}}}));
+  const cumulativeGeminiOutput='谢谢，我已记录预算 3000 美元，并会继续确认长期护理准备金的覆盖周期和家庭日常开销。';
+  upstreamSocket.send(JSON.stringify({serverContent:{inputTranscription:{text:'我的收入'},outputTranscription:{text:cumulativeGeminiOutput.slice(0,-8)}}}));
   upstreamSocket.send(JSON.stringify({ serverContent: {
     inputTranscription: { text: '是每年八万美元。' },
-    outputTranscription: { text: '我会记录并交由顾问复核。' },
+    outputTranscription: { text: cumulativeGeminiOutput },
     modelTurn: { parts: [{ inlineData: { data: 'AAA=', mimeType: 'audio/pcm;rate=24000' } }] },
     turnComplete: true,
   } }));
@@ -187,11 +199,12 @@ test('voice relay locks setup, persists final turns, forwards audio, and drains 
   // Persistence precedes WebSocket delivery; inspect the browser only after its turn ends.
   await waitUntil(() => browserEvents.some((event) => JSON.parse(event).type === 'turnComplete'));
   assert.deepEqual(persisted.map((event) => event.role), ['user', 'assistant']);
+  assert.equal(persisted[1].text,cumulativeGeminiOutput,'Gemini cumulative transcript replaces the shorter prefix without duplicating it');
   assert.notEqual(persisted[0].eventId, persisted[1].eventId);
   assert.match(persisted[0].eventId, /^live-session:voice:[0-9a-f-]+:1:user$/);
   assert.match(persisted[0].turnId, /^live-session:voice:[0-9a-f-]+:turn:1$/);
   assert(browserEvents.some((event) => event.includes('"type":"audio"')));
-  assert(browserEvents.some(event=>event.includes('谢谢，我会记录并交由顾问复核。')));
+  assert(browserEvents.some(event=>event.includes(cumulativeGeminiOutput)));
   const geminiEvents=browserEvents.map(event=>JSON.parse(event) as Record<string,unknown>);
   const geminiAudio=geminiEvents.find(event=>event.type==='audio');
   const geminiFinal=geminiEvents.find(event=>event.type==='transcript'&&event.role==='assistant'&&event.final===true);
@@ -585,6 +598,95 @@ test('OpenAI upstream failure force-persists a completed assistant transcript wi
   await waitUntil(()=>persisted.length===1);
   assert.deepEqual(persisted,[{role:'assistant',text:'服务断开前已经完成的回答。',final:true,interrupted:false,sourceItemId:'failed-output'}]);
   db().prepare('DELETE FROM ai_usage_calls WHERE session_id=?').run('failed-output-session');
+});
+
+test('OpenAI conservatively merges overlapping deltas and never promotes unconfirmed customer text',async(t)=>{
+  addUsageTestCase('case-overlap-transcript');
+  const upstream=new WebSocketServer({host:'127.0.0.1',port:0});await new Promise<void>(resolve=>upstream.once('listening',resolve));
+  const upstreamAddress=upstream.address();assert(upstreamAddress&&typeof upstreamAddress!=='string');let provider:WebSocket|undefined;
+  upstream.on('connection',socket=>{provider=socket;socket.send(JSON.stringify({type:'session.created',session:{model:'gpt-realtime-2.1'}}));socket.on('message',data=>{const event=JSON.parse(data.toString()) as Record<string,unknown>;if(event.type==='session.update')socket.send(JSON.stringify({type:'session.updated'}));if(event.type==='response.create'){socket.send(JSON.stringify({type:'response.created',response:{id:'overlap-response'}}));socket.send(JSON.stringify({type:'response.output_item.added',response_id:'overlap-response',item:{id:'overlap-output'}}));}});});
+  const persisted:Array<{role:string;text:string;final?:boolean}>=[];const statuses:string[]=[];
+  const hooks:VoiceHooks={consumeToken:()=>({sessionId:'overlap-transcript-session',caseId:'case-overlap-transcript'}),isActive:()=>true,getContext:()=>'{}',persist:(_session,event)=>{persisted.push(event);},status:(_session,state)=>{statuses.push(state);}};
+  const server=createServer();const relay=attachVoiceServer(server,hooks,{upstreamUrl:`ws://127.0.0.1:${upstreamAddress.port}`,configOverride:{provider:'openai',apiKey:'key',model:'gpt-realtime-2.1'}});
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(async()=>{await relay.close();await new Promise<void>(resolve=>server.close(()=>resolve()));await new Promise<void>(resolve=>upstream.close(()=>resolve()));removeSyntheticUsage('overlap-transcript-session');});
+  const address=server.address();assert(address&&typeof address!=='string');const browser=new WebSocket(`ws://127.0.0.1:${address.port}/voice?token=overlap-token`,{headers:{Origin:`http://127.0.0.1:${address.port}`}});
+  const events:string[]=[];browser.on('message',data=>events.push(data.toString()));await waitUntil(()=>events.some(event=>event.includes('"type":"ready"'))&&Boolean(provider));
+  const emit=(value:object)=>provider!.send(JSON.stringify(value));
+  emit({type:'input_audio_buffer.speech_started',item_id:'overlap-input'});emit({type:'input_audio_buffer.speech_stopped',item_id:'overlap-input'});emit({type:'input_audio_buffer.committed',item_id:'overlap-input'});
+  emit({type:'conversation.item.input_audio_transcription.delta',item_id:'overlap-input',delta:'我想保障'});emit({type:'conversation.item.input_audio_transcription.delta',item_id:'overlap-input',delta:'保障家人。'});
+  emit({type:'conversation.item.input_audio_transcription.delta',item_id:'amount-input',delta:'3'});emit({type:'conversation.item.input_audio_transcription.delta',item_id:'amount-input',delta:'300 美元'});
+  emit({type:'conversation.item.input_audio_transcription.delta',item_id:'repeat-input',delta:'我想'});emit({type:'conversation.item.input_audio_transcription.delta',item_id:'repeat-input',delta:'想清楚'});
+  emit({type:'response.output_audio_transcript.delta',response_id:'overlap-response',item_id:'overlap-output',delta:'请说您的'});emit({type:'response.output_audio_transcript.delta',response_id:'overlap-response',item_id:'overlap-output',delta:'您的主要目标。'});
+  emit({type:'response.output_audio_transcript.done',response_id:'overlap-response',item_id:'overlap-output',transcript:''});
+  emit({type:'conversation.item.input_audio_transcription.completed',item_id:'overlap-input',transcript:'',usage:{type:'duration',seconds:.05}});
+  emit({type:'conversation.item.input_audio_transcription.completed',item_id:'amount-input',transcript:'',usage:{type:'duration',seconds:.05}});
+  emit({type:'conversation.item.input_audio_transcription.completed',item_id:'repeat-input',transcript:'',usage:{type:'duration',seconds:.05}});
+  emit({type:'conversation.item.input_audio_transcription.delta',item_id:'authoritative-input',delta:'临时识别错误'});
+  emit({type:'conversation.item.input_audio_transcription.completed',item_id:'authoritative-input',transcript:'真实最终文本',usage:{type:'duration',seconds:.05}});
+  emit({type:'conversation.item.input_audio_transcription.delta',item_id:'missing-input',delta:'缺少完成值的临时文本'});
+  emit({type:'conversation.item.input_audio_transcription.completed',item_id:'missing-input',usage:{type:'duration',seconds:.05}});
+  emit({type:'conversation.item.input_audio_transcription.delta',item_id:'invalid-input',delta:'非字符串完成值的临时文本'});
+  emit({type:'conversation.item.input_audio_transcription.completed',item_id:'invalid-input',transcript:{unexpected:true},usage:{type:'duration',seconds:.05}});
+  emit({type:'response.done',response:{id:'overlap-response',usage:realtimeUsage()}});
+  await waitUntil(()=>persisted.length===7);
+  assert.deepEqual(persisted.map(event=>({role:event.role,text:event.text,final:event.final})),[
+    {role:'user',text:'我想保障家人。',final:false},
+    {role:'user',text:'3300 美元',final:false},
+    {role:'user',text:'我想想清楚',final:false},
+    {role:'user',text:'真实最终文本',final:true},
+    {role:'user',text:'缺少完成值的临时文本',final:false},
+    {role:'user',text:'非字符串完成值的临时文本',final:false},
+    {role:'assistant',text:'请说您的主要目标。',final:true},
+  ]);
+  assert(statuses.includes('transcript_incomplete'));
+  assert.deepEqual(await closeVoiceSession('overlap-transcript-session',500),{timedOut:false});
+});
+
+test('OpenAI drain timeout and close flush each partial transcript only once and ignore late events',async(t)=>{
+  addUsageTestCase('case-timeout-flush');
+  const upstream=new WebSocketServer({host:'127.0.0.1',port:0});await new Promise<void>(resolve=>upstream.once('listening',resolve));
+  const upstreamAddress=upstream.address();assert(upstreamAddress&&typeof upstreamAddress!=='string');let provider:WebSocket|undefined;
+  upstream.on('connection',socket=>{provider=socket;socket.send(JSON.stringify({type:'session.created',session:{model:'gpt-realtime-2.1'}}));socket.on('message',data=>{const event=JSON.parse(data.toString()) as Record<string,unknown>;if(event.type==='session.update')socket.send(JSON.stringify({type:'session.updated'}));if(event.type==='response.create'){socket.send(JSON.stringify({type:'response.created',response:{id:'timeout-response'}}));socket.send(JSON.stringify({type:'response.output_item.added',response_id:'timeout-response',item:{id:'timeout-output'}}));}});});
+  const persisted:Array<{role:string;text:string;final?:boolean}>=[];
+  const hooks:VoiceHooks={consumeToken:()=>({sessionId:'timeout-flush-session',caseId:'case-timeout-flush'}),isActive:()=>true,getContext:()=>'{}',persist:(_session,event)=>{persisted.push(event);},status:()=>undefined};
+  const server=createServer();const relay=attachVoiceServer(server,hooks,{upstreamUrl:`ws://127.0.0.1:${upstreamAddress.port}`,configOverride:{provider:'openai',apiKey:'key',model:'gpt-realtime-2.1'}});
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(async()=>{await relay.close();await new Promise<void>(resolve=>server.close(()=>resolve()));await new Promise<void>(resolve=>upstream.close(()=>resolve()));removeSyntheticUsage('timeout-flush-session');});
+  const address=server.address();assert(address&&typeof address!=='string');const browser=new WebSocket(`ws://127.0.0.1:${address.port}/voice?token=timeout-flush-token`,{headers:{Origin:`http://127.0.0.1:${address.port}`}});
+  const events:string[]=[];browser.on('message',data=>events.push(data.toString()));await waitUntil(()=>events.some(event=>event.includes('"type":"ready"'))&&Boolean(provider));
+  provider!.send(JSON.stringify({type:'conversation.item.input_audio_transcription.delta',item_id:'timeout-input',delta:'只保存一次的客户片段'}));
+  provider!.send(JSON.stringify({type:'response.output_audio_transcript.delta',response_id:'timeout-response',item_id:'timeout-output',delta:'只保存一次的助手片段'}));
+  await waitUntil(()=>events.some(event=>event.includes('只保存一次的助手片段')));
+  assert.deepEqual(await closeVoiceSession('timeout-flush-session',10),{timedOut:true});
+  const beforeLate=structuredClone(persisted);
+  if(provider!.readyState===WebSocket.OPEN){
+    provider!.send(JSON.stringify({type:'conversation.item.input_audio_transcription.completed',item_id:'timeout-input',transcript:'迟到客户最终文本',usage:{type:'duration',seconds:.05}}));
+    provider!.send(JSON.stringify({type:'response.output_audio_transcript.done',response_id:'timeout-response',item_id:'timeout-output',transcript:'迟到助手最终文本'}));
+  }
+  await new Promise(resolve=>setTimeout(resolve,30));
+  assert.deepEqual(persisted,beforeLate);
+  assert.deepEqual(persisted.map(event=>({role:event.role,text:event.text,final:event.final})),[
+    {role:'user',text:'只保存一次的客户片段',final:false},
+    {role:'assistant',text:'只保存一次的助手片段',final:false},
+  ]);
+});
+
+test('OpenAI upstream close preserves arrived partial user and assistant transcripts as incomplete',async(t)=>{
+  addUsageTestCase('case-partial-close');
+  const upstream=new WebSocketServer({host:'127.0.0.1',port:0});await new Promise<void>(resolve=>upstream.once('listening',resolve));
+  const upstreamAddress=upstream.address();assert(upstreamAddress&&typeof upstreamAddress!=='string');let provider:WebSocket|undefined;
+  upstream.on('connection',socket=>{provider=socket;socket.send(JSON.stringify({type:'session.created',session:{model:'gpt-realtime-2.1'}}));socket.on('message',data=>{const event=JSON.parse(data.toString()) as Record<string,unknown>;if(event.type==='session.update')socket.send(JSON.stringify({type:'session.updated'}));if(event.type==='response.create'){socket.send(JSON.stringify({type:'response.created',response:{id:'partial-close-response'}}));socket.send(JSON.stringify({type:'response.output_item.added',response_id:'partial-close-response',item:{id:'partial-close-output'}}));}});});
+  const persisted:Array<{role:string;text:string;final?:boolean;interrupted?:boolean}>=[];const statuses:string[]=[];
+  const hooks:VoiceHooks={consumeToken:()=>({sessionId:'partial-close-session',caseId:'case-partial-close'}),isActive:()=>true,getContext:()=>'{}',persist:(_session,event)=>{persisted.push(event);},status:(_session,state)=>{statuses.push(state);}};
+  const server=createServer();const relay=attachVoiceServer(server,hooks,{upstreamUrl:`ws://127.0.0.1:${upstreamAddress.port}`,configOverride:{provider:'openai',apiKey:'key',model:'gpt-realtime-2.1'}});
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(async()=>{await relay.close();await new Promise<void>(resolve=>server.close(()=>resolve()));await new Promise<void>(resolve=>upstream.close(()=>resolve()));removeSyntheticUsage('partial-close-session');});
+  const address=server.address();assert(address&&typeof address!=='string');const browser=new WebSocket(`ws://127.0.0.1:${address.port}/voice?token=partial-close-token`,{headers:{Origin:`http://127.0.0.1:${address.port}`}});
+  const events:string[]=[];browser.on('message',data=>events.push(data.toString()));await waitUntil(()=>events.some(event=>event.includes('"type":"ready"'))&&Boolean(provider));
+  provider!.send(JSON.stringify({type:'conversation.item.input_audio_transcription.delta',item_id:'partial-close-input',delta:'断线前客户说到这里'}));
+  provider!.send(JSON.stringify({type:'response.output_audio_transcript.delta',response_id:'partial-close-response',item_id:'partial-close-output',delta:'断线前助手说到这里'}));
+  await waitUntil(()=>events.some(event=>event.includes('断线前客户说到这里'))&&events.some(event=>event.includes('断线前助手说到这里')));
+  provider!.close(1011,'synthetic upstream failure');await waitForClose(browser);await waitUntil(()=>persisted.length===2);
+  assert.deepEqual(persisted.map(event=>({role:event.role,text:event.text,final:event.final,interrupted:event.interrupted})),[{role:'user',text:'断线前客户说到这里',final:false,interrupted:false},{role:'assistant',text:'断线前助手说到这里',final:false,interrupted:true}]);
+  assert(statuses.includes('transcript_incomplete'));
 });
 
 test('a rejected persist does not poison the upstream queue or leave a live session',async(t)=>{
@@ -1075,8 +1177,8 @@ test('OpenAI voice fixes Whisper for the session and meters duration usage at it
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(async()=>{await relay.close();await new Promise<void>(resolve=>server.close(()=>resolve()));await new Promise<void>(resolve=>upstream.close(()=>resolve()));});
   const address=server.address();assert(address&&typeof address!=='string');const browser=new WebSocket(`ws://127.0.0.1:${address.port}/voice?token=x`,{headers:{Origin:`http://127.0.0.1:${address.port}`}});
   const events:string[]=[];browser.on('message',data=>events.push(data.toString()));await waitUntil(()=>events.some(event=>event.includes('Whisper 测试转写')));
-  const session=received.find(event=>event.type==='session.update')?.session as {audio?:{input?:{transcription?:{model?:string}}}}|undefined;
-  assert.equal(session?.audio?.input?.transcription?.model,'whisper-1');assert.deepEqual(await closeVoiceSession('whisper-session',500),{timedOut:false});
+  const session=received.find(event=>event.type==='session.update')?.session as {audio?:{input?:{transcription?:{model?:string;prompt?:unknown}}}}|undefined;
+  assert.equal(session?.audio?.input?.transcription?.model,'whisper-1');assert.equal(session?.audio?.input?.transcription?.prompt,undefined,'Realtime whisper-1 prompt is omitted because current docs do not establish compatibility for this conversation session');assert.deepEqual(await closeVoiceSession('whisper-session',500),{timedOut:false});
   const latest=getUsageSummary('org-demo','case-10',true).records[0];assert.equal(latest.status,'settled');assert.equal(latest.costMicros,6_000);assert.equal(latest.transcriptionSeconds,60);
 });
 

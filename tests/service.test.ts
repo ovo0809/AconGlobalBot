@@ -591,35 +591,37 @@ test('report PDF, fact versions, review queue and dry-run notification snapshots
 
   assert.equal((await advisor.action({ action: 'cancelSend', caseId: 'case-1', version: 2 })).response.status, 200);
   assert.equal(((await advisor.bootstrap('case-1')).data as Bootstrap).notifications.length, 0);
-  assert.equal((await advisor.action({ action: 'submitReview', caseId: 'case-1' })).response.status, 200);
+  const v2 = versioned.reports.find((report) => report.version === 2);
+  assert.ok(v2);
+  assert.equal((await advisor.action({ action: 'submitReview', caseId: 'case-1', version: 2, snapshotId: v2.snapshotId })).response.status, 200);
 
   const charles = new BrowserSession();
   const charlesData = await charles.login('charles@aeconn.example');
   assert.ok(charlesData.cases.some((record) => record.id === 'case-1'));
-  const missingReason = await charles.action({ action: 'review', caseId: 'case-1', decision: 'approved', reason: '' });
-  assert.equal(missingReason.response.status, 400);
-  const reviewed = await charles.action({ action: 'review', caseId: 'case-1', decision: 'approved', reason: '已核对合成案例的引用与缺失项' });
+  const invalidDecision = await charles.action({ action: 'review', caseId: 'case-1', version: 2, snapshotId: v2.snapshotId, decision: 'amended', reason: '旧决定值' });
+  assert.equal(invalidDecision.response.status, 400);
+  const reviewed = await charles.action({ action: 'review', caseId: 'case-1', version: 2, snapshotId: v2.snapshotId, decision: 'approved', reason: '这条不应覆盖批准声明' });
   assert.equal(reviewed.response.status, 200, JSON.stringify(reviewed.data));
-  assert.equal(reviewed.data.version, 3);
+  assert.equal(reviewed.data.version, 2);
 
   const reviewedData = (await advisor.bootstrap('case-1')).data as Bootstrap;
-  const v3 = reviewedData.reports.find((report) => report.version === 3);
-  assert.ok(v3);
-  assert.equal(v3.reviewStatus, 'reviewed');
-  assert.match(v3.fullText, /本版本人工复核意见：approved：已核对合成案例的引用与缺失项/);
-  assert.ok(v3.headerLines?.some((line) => line.includes('已复核')));
+  assert.equal(reviewedData.activeCase?.reportVersion, 2, '审批不生成新报告版本');
+  assert.equal(reviewedData.reports.length, versioned.reports.length);
   assert.equal(reviewedData.reviews.at(-1)?.decision, 'approved');
-  const approve = await advisor.action({ action: 'approveSend', caseId: 'case-1', version: 3, snapshotId: v3.snapshotId, recipientFingerprint: v3.recipientFingerprint });
+  assert.equal(reviewedData.reviews.at(-1)?.reason, '我已核对这份报告，同意批准');
+  const approve = await advisor.action({ action: 'approveSend', caseId: 'case-1', version: 2, snapshotId: v2.snapshotId, recipientFingerprint: v2.recipientFingerprint });
   assert.equal(approve.response.status, 200, JSON.stringify(approve.data));
-  assert.equal((await advisor.action({ action: 'approveSend', caseId: 'case-1', version: 3, snapshotId: v3.snapshotId, recipientFingerprint: v3.recipientFingerprint })).response.status, 200);
+  assert.equal((await advisor.action({ action: 'approveSend', caseId: 'case-1', version: 2, snapshotId: v2.snapshotId, recipientFingerprint: v2.recipientFingerprint })).response.status, 200);
   const afterApproval = (await advisor.bootstrap('case-1')).data as Bootstrap;
-  assert.equal(afterApproval.notifications.length, 2);
-  for (const job of afterApproval.notifications) {
+  assert.equal(afterApproval.notifications.filter(job=>job.type==='review_request').length, 1);
+  const distributionJobs=afterApproval.notifications.filter(job=>job.type!=='review_request');
+  assert.equal(distributionJobs.length, 2);
+  for (const job of distributionJobs) {
     assert.equal(job.status, 'dry_run');
     assert.match(job.body, /Aeconn AI Agent 内部报告/);
     assert.equal(job.caseId, 'case-1');
-    assert.match(job.body, /版本 3/);
-    assert.match(job.attachmentUrl, /version=3/);
+    assert.match(job.body, /版本 2/);
+    assert.match(job.attachmentUrl, /version=2/);
   }
 
   const v1Again = await advisor.report('case-1', 1);
@@ -631,7 +633,10 @@ test('reviewer can correct facts only on an assigned case and the subsequent rev
   const advisor = new BrowserSession();
   await advisor.login('advisor1@aeconn.example');
   assert.equal((await advisor.action({ action: 'generateReport', caseId: 'case-3' })).response.status, 200);
-  assert.equal((await advisor.action({ action: 'submitReview', caseId: 'case-3' })).response.status, 200);
+  const initial=(await advisor.bootstrap('case-3')).data as Bootstrap;
+  const initialReport=initial.reports.find(report=>report.version===initial.activeCase?.reportVersion);
+  assert.ok(initialReport);
+  assert.equal((await advisor.action({ action: 'submitReview', caseId: 'case-3', version:initialReport.version, snapshotId:initialReport.snapshotId })).response.status, 200);
 
   const charles = new BrowserSession();
   await charles.login('charles@aeconn.example');
@@ -646,15 +651,18 @@ test('reviewer can correct facts only on an assigned case and the subsequent rev
   assert.equal(care?.value, '希望由家人协助居家照护');
   assert.equal(afterCorrection.reports.find((report) => report.version === 1)?.stale, true);
 
-  const reviewed = await charles.action({ action: 'review', caseId: 'case-3', decision: 'amended', reason: '已确认照护偏好；其余缺失项保留待顾问追问' });
+  const current=afterCorrection.reports.find(report=>report.version===2);
+  assert.ok(current);
+  assert.equal((await advisor.action({action:'submitReview',caseId:'case-3',version:2,snapshotId:current.snapshotId})).response.status,200);
+  const reviewed = await charles.action({ action: 'review', caseId: 'case-3', version:2, snapshotId:current.snapshotId, decision: 'returned', reason: '哪一项需要补充：请核对照护备选人' });
   assert.equal(reviewed.response.status, 200, JSON.stringify(reviewed.data));
-  assert.equal(reviewed.data.version, 3);
+  assert.equal(reviewed.data.version, 2);
   const final = (await charles.bootstrap('case-3')).data as Bootstrap;
-  const reviewedReport = final.reports.find((report) => report.version === 3);
-  assert.ok(reviewedReport);
-  assert.match(reviewedReport.fullText, /本版本人工复核意见：amended：已确认照护偏好；其余缺失项保留待顾问追问/);
-  assert.ok(reviewedReport.headerLines?.some((line) => line.includes('已复核')));
-  assert.equal(final.reviews.at(-1)?.reason, '已确认照护偏好；其余缺失项保留待顾问追问');
+  assert.equal(final.activeCase?.reportVersion,2);
+  assert.equal(final.activeCase?.status,'returned');
+  assert.equal(final.reviews.at(-1)?.reason, '哪一项需要补充：请核对照护备选人');
+  const changed=await charles.action({ action:'review',caseId:'case-3',version:2,snapshotId:current.snapshotId,decision:'returned',reason:'改变原因' });
+  assert.equal(changed.response.status,409,'已记录的决定不能改写');
 });
 
 test('review report, record and audit commit atomically and identical retries are idempotent',async()=>{
@@ -664,16 +672,17 @@ test('review report, record and audit commit atomically and identical retries ar
   await advisor.action({action:'enterClient',caseId});await advisor.action({action:'chooseEntry',caseId,entry:'life'});
   await advisor.action({action:'message',caseId,text:'我想为家人准备保障',eventId:'review-atomic-goal'});
   await advisor.action({action:'end',caseId});await drainReportJobs();
-  assert.equal((await advisor.action({action:'submitReview',caseId})).response.status,200);
-
   const before=(await advisor.bootstrap(caseId)).data as Bootstrap;
   const beforeVersion=before.activeCase!.reportVersion,beforeReports=before.reports.length;
-  assert.equal(before.activeCase?.status,'pending_review');
+  const report=before.reports.find(item=>item.version===beforeVersion);assert.ok(report);
+  assert.equal((await advisor.action({action:'submitReview',caseId,version:beforeVersion,snapshotId:report.snapshotId})).response.status,200);
+  const submitted=(await advisor.bootstrap(caseId)).data as Bootstrap;
+  assert.equal(submitted.activeCase?.status,'pending_review');
 
   const {db}=await import('../lib/db');
   db().exec(`CREATE TEMP TRIGGER fail_review_atomic BEFORE INSERT ON reviews WHEN NEW.case_id='${caseId}' BEGIN SELECT RAISE(ABORT,'synthetic review rollback'); END`);
   const charles=new BrowserSession();await charles.login('charles@aeconn.example');
-  const input={action:'review',caseId,decision:'approved',reason:'合成复核事务检查'};
+  const input={action:'review',caseId,version:beforeVersion,snapshotId:report.snapshotId,decision:'approved',reason:'合成复核事务检查'};
   try{
     const failed=await charles.action(input);assert.equal(failed.response.status,500);
   }finally{db().exec('DROP TRIGGER IF EXISTS fail_review_atomic');}
@@ -687,7 +696,7 @@ test('review report, record and audit commit atomically and identical retries ar
 
   db().exec(`CREATE TEMP TRIGGER fail_review_audit BEFORE INSERT ON audit_events WHEN NEW.case_id='${caseId}' AND NEW.action='review.recorded' BEGIN SELECT RAISE(ABORT,'synthetic review audit rollback'); END`);
   try{
-    const failed=await charles.action({...input,decision:'quote_handoff',reason:'合成报价交接事务检查'});assert.equal(failed.response.status,500);
+    const failed=await charles.action({...input,decision:'returned',reason:'哪一项需要补充：合成审核交接'});assert.equal(failed.response.status,500);
   }finally{db().exec('DROP TRIGGER IF EXISTS fail_review_audit');}
   const auditRolledBack=(await advisor.bootstrap(caseId)).data as Bootstrap;
   assert.equal(auditRolledBack.activeCase?.reportVersion,beforeVersion);
@@ -702,10 +711,12 @@ test('review report, record and audit commit atomically and identical retries ar
   const repeated=await charles.action(input);assert.equal(repeated.response.status,200,JSON.stringify(repeated.data));
   assert.equal(repeated.data.version,first.data.version);
   const final=(await advisor.bootstrap(caseId)).data as Bootstrap;
+  assert.equal(final.activeCase?.reportVersion,beforeVersion,'审批不生成新报告');
+  assert.equal(final.reports.length,beforeReports);
   assert.equal(final.reviews.length,1);
-  assert.equal(final.reviews[0].reportVersion,first.data.version);
+  assert.equal(final.reviews[0].reportVersion,beforeVersion);
   assert.equal((db().prepare("SELECT COUNT(*) count FROM audit_events WHERE case_id=? AND action='review.recorded' AND json_extract(metadata,'$.version')=?").get(caseId,Number(first.data.version)) as {count:number}).count,1);
-  assert.equal((db().prepare("SELECT actor_id FROM audit_events WHERE case_id=? AND action='report.generated' AND json_extract(metadata,'$.version')=?").get(caseId,Number(first.data.version)) as {actor_id:string}).actor_id,'charles');
+  assert.equal((db().prepare("SELECT actor_id FROM audit_events WHERE case_id=? AND action='review.recorded' AND json_extract(metadata,'$.version')=?").get(caseId,Number(first.data.version)) as {actor_id:string}).actor_id,'charles');
 });
 
 test('recipient changes invalidate previews, and pending policy blocks unreviewed live send', async () => {
@@ -766,7 +777,7 @@ test('online backup and restore preserve the populated application database byte
     const sourceVersions = source.prepare('SELECT case_id, version, snapshot_id FROM reports ORDER BY case_id, version').all();
     const restoredVersions = restored.prepare('SELECT case_id, version, snapshot_id FROM reports ORDER BY case_id, version').all();
     assert.deepEqual(restoredVersions, sourceVersions);
-    assert.ok(sourceVersions.some((row) => Number(row.version) >= 3), 'expected multiple immutable report versions');
+    assert.ok(sourceVersions.some((row) => Number(row.version) >= 2), 'expected multiple immutable report versions without creating one during review');
 
     const sourcePdfs = source.prepare('SELECT case_id, version, pdf FROM reports ORDER BY case_id, version').all() as { case_id: string; version: number; pdf: Uint8Array }[];
     const restoredPdfs = restored.prepare('SELECT case_id, version, pdf FROM reports ORDER BY case_id, version').all() as { case_id: string; version: number; pdf: Uint8Array }[];

@@ -5,6 +5,7 @@ import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypt
 import { scenarios } from './scenarios';
 import type { Case, Client, ProfileField, Settings, User } from './domain';
 
+export const DATABASE_SCHEMA_VERSION = 10;
 export const now = () => new Date().toISOString();
 export const id = ():string => randomUUID();
 export const pack = (value: unknown) => JSON.stringify(value);
@@ -47,6 +48,10 @@ export function db():DatabaseSync {
     CREATE TABLE IF NOT EXISTS recording_segments (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES recording_sessions(id), chunk_index INTEGER NOT NULL, start_seconds REAL NOT NULL, end_seconds REAL NOT NULL, original_text TEXT NOT NULL, reviewed_text TEXT NOT NULL, speaker TEXT NOT NULL DEFAULT 'unclear', actor_id TEXT REFERENCES users(id));
     CREATE TABLE IF NOT EXISTS recording_extractions (session_id TEXT PRIMARY KEY REFERENCES recording_sessions(id), transcript_hash TEXT NOT NULL, message_session_id TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS messages_case ON messages(case_id);
+    CREATE INDEX IF NOT EXISTS interviews_case_state ON interviews(case_id,state);
+    CREATE INDEX IF NOT EXISTS recording_queue ON recording_sessions(created_at) WHERE state IN ('queued','transcribing');
+    CREATE INDEX IF NOT EXISTS recording_pending ON recording_chunks(session_id,chunk_index) WHERE status='saved';
+    CREATE INDEX IF NOT EXISTS recording_review ON recording_segments(session_id,chunk_index,start_seconds,id);
     CREATE INDEX IF NOT EXISTS cases_client ON cases(client_id);
     CREATE INDEX IF NOT EXISTS cases_owner ON cases(owner_id);
     CREATE INDEX IF NOT EXISTS cases_reviewer ON cases(reviewer_id);
@@ -61,7 +66,7 @@ export function db():DatabaseSync {
     CREATE UNIQUE INDEX IF NOT EXISTS material_documents_import_source ON material_documents(json_extract(doc,'$.importSource.jobId'),json_extract(doc,'$.importSource.index')) WHERE json_extract(doc,'$.importSource.jobId') IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS material_import_jobs_owner_request ON material_import_jobs(owner_id,json_extract(doc,'$.requestId'));
     CREATE INDEX IF NOT EXISTS material_import_jobs_case_state ON material_import_jobs(case_id,state);
-    PRAGMA user_version=10;
+    PRAGMA user_version=${DATABASE_SCHEMA_VERSION};
   `);
   if(!database.prepare('PRAGMA table_info(interviews)').all().some(row=>row.name==='epoch'))database.exec('ALTER TABLE interviews ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0');
   for(const table of ['auth_sessions','voice_tokens']){
